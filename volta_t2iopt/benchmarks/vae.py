@@ -14,21 +14,12 @@ import numpy as np
 import torch
 
 from ..paths import cache_root
+from ..runtime.timing import bench_cuda
 from ..validate.metrics import ssim
 
 
 def bench(fn, reps: int = 3) -> tuple[float, torch.Tensor]:
-    fn()
-    torch.cuda.synchronize()
-    times, img = [], None
-    for _ in range(reps):
-        s, e = torch.cuda.Event(True), torch.cuda.Event(True)
-        s.record()
-        img = fn()
-        e.record()
-        torch.cuda.synchronize()
-        times.append(s.elapsed_time(e))
-    return sorted(times)[len(times) // 2], img
+    return bench_cuda(fn, warmup=1, reps=reps)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -43,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from diffusers import AutoencoderKL
 
-    lat = torch.load(args.latent, map_location="cuda", weights_only=False).float()
+    lat = torch.load(args.latent, map_location="cuda", weights_only=True).float()
     print(f"latent {tuple(lat.shape)} |max|={lat.abs().max().item():.3f}")
     results = {}
     for name, dt in (("bf16", torch.bfloat16), ("fp16", torch.float16)):

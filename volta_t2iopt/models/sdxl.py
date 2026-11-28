@@ -75,18 +75,19 @@ class SDXLAdapter(ModelAdapter):
 
     def run(self, pipe, conditions: GenerationConditions, *, size: int, steps: int,
             seed: int = 0, output_type: str = "pil", callback=None) -> list:
+        dev = self.pipe_device(pipe)
         kwargs: dict[str, Any] = dict(
             height=size, width=size, num_inference_steps=steps,
             guidance_scale=self.default_guidance,
-            generator=torch.Generator("cuda").manual_seed(seed),
+            generator=torch.Generator(dev).manual_seed(seed),
             output_type=output_type, callback_on_step_end=callback, return_dict=False,
         )
-        kwargs["prompt_embeds"] = conditions.tensors[0].to("cuda")
+        kwargs["prompt_embeds"] = conditions.tensors[0].to(dev)
         if len(conditions.tensors) > 1:
-            kwargs["negative_prompt_embeds"] = conditions.tensors[1].to("cuda")
+            kwargs["negative_prompt_embeds"] = conditions.tensors[1].to(dev)
         for k, v in conditions.extras.items():
             if torch.is_tensor(v):
-                kwargs[k] = v.to("cuda")
+                kwargs[k] = v.to(dev)
         try:
             out = pipe(**kwargs)
         except TypeError:

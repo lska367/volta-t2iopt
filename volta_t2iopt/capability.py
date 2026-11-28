@@ -128,29 +128,17 @@ def measure_ops(device: int = 0) -> dict:
     形状取自 1024² 的 Z-Image（dim=3840，tokens=64×64，heads=30，head_dim=128），
     这样测出来的倍数能直接和端到端预算对上，而不是一个抽象的 TFLOPS 数字。
     """
+    from .runtime.timing import bench_cuda
+
     out: dict = {}
     m, n, k = 4096, 3840, 3840
     flops = 2 * m * n * k
-
-    def _bench(fn, reps: int = 5) -> float:
-        for _ in range(2):
-            fn()
-        torch.cuda.synchronize()
-        ts = []
-        for _ in range(reps):
-            s, e = torch.cuda.Event(True), torch.cuda.Event(True)
-            s.record()
-            fn()
-            e.record()
-            torch.cuda.synchronize()
-            ts.append(s.elapsed_time(e))
-        return sorted(ts)[len(ts) // 2]
 
     with torch.no_grad():
         for name, dt in (("fp16", torch.float16), ("bf16", torch.bfloat16)):
             x = torch.randn(m, k, device=device, dtype=dt)
             w = torch.randn(n, k, device=device, dtype=dt) * 0.02
-            ms = _bench(lambda: x @ w.T)
+            ms, _ = bench_cuda(lambda: x @ w.T, warmup=2, reps=5)
             out[f"gemm_{name}_tflops"] = round(flops / (ms * 1e-3) / 1e12, 2)
             del x, w
             torch.cuda.empty_cache()
@@ -159,7 +147,8 @@ def measure_ops(device: int = 0) -> dict:
         q = torch.randn(1, 30, 4160, 128, device=device, dtype=torch.float16)
         for name, dt in (("fp16", torch.float16), ("bf16", torch.bfloat16)):
             qq, kk, vv = q.to(dt), q.to(dt), q.to(dt)
-            ms = _bench(lambda: torch.nn.functional.scaled_dot_product_attention(qq, kk, vv), reps=3)
+            ms, _ = bench_cuda(lambda: torch.nn.functional.scaled_dot_product_attention(qq, kk, vv),
+                               warmup=2, reps=3)
             out[f"sdpa_{name}_ms"] = round(ms, 1)
             del qq, kk, vv
             torch.cuda.empty_cache()

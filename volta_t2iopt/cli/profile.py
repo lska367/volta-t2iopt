@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import argparse
-
 from ..analysis.profiler import profile_run
+from ..config import preset_label
 from ..runtime.loader import load_optimized
 from ._common import add_model_args
 
@@ -26,7 +25,7 @@ def run(args) -> int:
     print(sess.summary())
     rep = profile_run(pipe, sess.adapter, prompt=args.prompt,
                       size=args.size or sess.adapter.default_size, steps=args.steps,
-                      seed=args.seed, out_dir=args.out, tag=args.preset,
+                      seed=args.seed, out_dir=args.out, tag=preset_label(args.preset),
                       collect_layers=not args.no_layers, verbose=not args.quiet)
     print(f"\n结论：forward(profiler) {rep['fwd_profiled_ms']:.0f} ms → "
           f"干净 {rep['fwd_clean_ms']:.0f} ms；VAE {rep['vae_ms']:.0f} ms")

@@ -65,7 +65,9 @@ class OptimizationSession:
             except Exception as exc:  # 单点失败不影响其它 pass
                 rep = PatchResult(pass_name=name, applied=False,
                                   reason=f"apply 抛异常，已跳过：{type(exc).__name__}: {exc}")
-            self._passes[name] = inst
+            inst.result = rep
+            if rep.applied:
+                self._passes[name] = inst
             self.reports.append(rep)
         self._applied = True
         return self
@@ -77,6 +79,7 @@ class OptimizationSession:
             except Exception as exc:  # pragma: no cover
                 print(f"[warn] revert {name} 失败：{exc}")
         self._passes.clear()
+        self.reports.clear()
         self._applied = False
 
     # --- 查询 ---

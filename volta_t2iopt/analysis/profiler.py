@@ -19,14 +19,13 @@ from typing import Any
 
 import torch
 
+from ..config import preset_label
 from ..models import detect_adapter
 from ..paths import results_root
 from ..runtime.cache import prepare_conditions
-from ..runtime.timing import spans_ms, timed_decode
+from ..runtime.timing import Mark, spans_ms, timed_decode
 from .layer_stats import LinearStats, format_layer_table
 from .trace import kernel_stats
-
-LINEAR_CLASSES = ("nn.Linear",)
 
 
 def _has_hybrid(module: torch.nn.Module) -> bool:
@@ -55,6 +54,10 @@ def profile_run(pipe, adapter=None, *, prompt: str = "portrait", size: int = 102
             print("[hook] 跳过逐层统计（已替换为 HybridLinear 或已关闭）", flush=True)
 
     orig_forward = denoiser.forward
+    has_cuda = torch.cuda.is_available()
+    activities = [torch.profiler.ProfilerActivity.CPU]
+    if has_cuda:
+        activities.append(torch.profiler.ProfilerActivity.CUDA)
     state: dict[str, Any] = {"done": 0, "prof": None, "prof_ms": 0.0, "clean_ms": 0.0}
 
     def wrapped(*args, **kwargs):
@@ -62,45 +65,49 @@ def profile_run(pipe, adapter=None, *, prompt: str = "portrait", size: int = 102
             return orig_forward(*args, **kwargs)
         state["done"] += 1
         if state["done"] == 1:
-            m0, m1 = torch.cuda.Event(True), torch.cuda.Event(True)
-            m0.record()
-            with torch.profiler.profile(
-                    activities=[torch.profiler.ProfilerActivity.CPU,
-                                torch.profiler.ProfilerActivity.CUDA]) as prof:
+            m0 = Mark().record()
+            with torch.profiler.profile(activities=activities) as prof:
                 result = orig_forward(*args, **kwargs)
-            m1.record()
-            torch.cuda.synchronize()
-            state["prof"], state["prof_ms"] = prof, m0.elapsed_time(m1)
+            m1 = Mark().record()
+            if has_cuda:
+                torch.cuda.synchronize()
+            state["prof"], state["prof_ms"] = prof, m1.since(m0)
             return result
-        m0, m1 = torch.cuda.Event(True), torch.cuda.Event(True)
-        m0.record()
+        m0 = Mark().record()
         result = orig_forward(*args, **kwargs)
-        m1.record()
-        torch.cuda.synchronize()
-        state["clean_ms"] = m0.elapsed_time(m1)
+        m1 = Mark().record()
+        if has_cuda:
+            torch.cuda.synchronize()
+        state["clean_ms"] = m1.since(m0)
         return result
 
     denoiser.forward = wrapped
-    torch.cuda.reset_peak_memory_stats()
-    with timed_decode(pipe) as decode_spans:
-        t0 = time.time()
-        adapter.run(pipe, conditions, size=size, steps=steps, seed=seed, output_type="pil",
-                    callback=None)
-        wall_s = time.time() - t0
-    torch.cuda.synchronize()
-    denoiser.forward = orig_forward
-    if stats:
-        stats.enabled = False
+    try:
+        if has_cuda:
+            torch.cuda.reset_peak_memory_stats()
+        with timed_decode(pipe) as decode_spans:
+            t0 = time.time()
+            adapter.run(pipe, conditions, size=size, steps=steps, seed=seed, output_type="pil",
+                        callback=None)
+            if has_cuda:
+                torch.cuda.synchronize()
+            wall_s = time.time() - t0
+    finally:
+        denoiser.forward = orig_forward
+        if stats:
+            stats.remove()
 
-    rep: dict = dict(model=adapter.name, preset=tag or "profile", size=size, steps=steps,
-                     prompt=prompt, wall_s=round(wall_s, 1),
+    safe_tag = preset_label(tag) if tag else ""
+    rep: dict = dict(kind="profile", model=adapter.name, preset=safe_tag or "profile", size=size,
+                     steps=steps, prompt=prompt, wall_s=round(wall_s, 1),
                      fwd_profiled_ms=round(state["prof_ms"], 1),
                      fwd_clean_ms=round(state["clean_ms"], 1),
                      vae_ms=round(spans_ms(decode_spans), 1),
-                     peak_gib=round(torch.cuda.max_memory_allocated() / 2**30, 2))
+                     peak_gib=(round(torch.cuda.max_memory_allocated() / 2**30, 2)
+                               if has_cuda else 0.0))
 
     if state["prof"] is not None:
-        trace = out / f"trace_{tag or 'profile'}_{adapter.name}_{size}.json"
+        trace = out / f"trace_{safe_tag or 'profile'}_{adapter.name}_{size}.json"
         state["prof"].export_chrome_trace(str(trace))
         rep["trace"] = str(trace)
         rep["kernels"] = kernel_stats(trace)
@@ -115,7 +122,7 @@ def profile_run(pipe, adapter=None, *, prompt: str = "portrait", size: int = 102
         if verbose:
             print(format_layer_table(stats.rows), flush=True)
 
-    path = out / f"profile_{tag or 'default'}_{adapter.name}_{size}.json"
+    path = out / f"profile_{safe_tag or 'default'}_{adapter.name}_{size}.json"
     path.write_text(json.dumps(rep, indent=2, ensure_ascii=False))
     rep["file"] = str(path)
     if verbose:

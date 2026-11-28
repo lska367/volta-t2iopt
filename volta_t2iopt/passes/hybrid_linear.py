@@ -28,8 +28,7 @@ attention 的输出投影在 fp16 下会溢出（注意力输出量级 ~400 × 3
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import torch
 import torch.nn as nn
@@ -44,9 +43,11 @@ K_MAX = 20
 def required_k(amax: float, rowsum: float, out_limit: float = OUT_LIMIT,
                k_max: int = K_MAX) -> int:
     """纯 Python 版：给定 |x|max 与权重 ∞-范数，算需要缩放 2^-k 的 k（供工具/测试用）。"""
-    if amax <= 0 or rowsum <= 0:
+    if amax <= 0:
         return 0
-    need = amax * rowsum / out_limit
+    # 同时约束缩放后输入 |x·s| ≤ out_limit（防止 rowsum < 1 时 x 转 fp16 溢出 / 0·inf → nan）
+    eff_rowsum = max(float(rowsum), 1.0)
+    need = amax * eff_rowsum / out_limit
     if need <= 1.0:
         return 0
     k = 0
@@ -59,7 +60,8 @@ def prescale_k(x: torch.Tensor, rowsum: float, out_limit: float = OUT_LIMIT,
                k_max: int = K_MAX) -> torch.Tensor:
     """张量版：k 是 0 维 GPU 张量，**不产生 host 同步**。"""
     amax = x.abs().amax()
-    k = torch.clamp(torch.ceil(torch.log2(amax * (rowsum / out_limit))), 0.0, float(k_max))
+    eff_rowsum = max(float(rowsum), 1.0)
+    k = torch.clamp(torch.ceil(torch.log2(amax * (eff_rowsum / out_limit))), 0.0, float(k_max))
     return k
 
 
@@ -231,10 +233,10 @@ class HybridLinearPass(Pass):
             cur = getattr(parent, name, None)
             if not isinstance(cur, HybridLinear):
                 continue
-            lin = nn.Linear(cur.w.shape[1], cur.w.shape[0], bias=cur.bias is not None)
-            lin.weight.data = cur.w.detach().to(cur.src_dtype).clone()
+            lin = nn.Linear(cur.w.shape[1], cur.w.shape[0], bias=cur.bias is not None, device="meta")
+            lin.weight = nn.Parameter(cur.w.detach().to(cur.src_dtype).clone())
             if cur.bias is not None:
-                lin.bias.data = cur.bias.detach().clone()
+                lin.bias = nn.Parameter(cur.bias.detach().clone())
             setattr(parent, name, lin)
         self._undo = []
         if self._matmul_flag is not None and torch.cuda.is_available():

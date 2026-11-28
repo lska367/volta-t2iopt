@@ -45,13 +45,14 @@ class GenericAdapter(ModelAdapter):
 
     def run(self, pipe, conditions: GenerationConditions, *, size: int, steps: int,
             seed: int = 0, output_type: str = "pil", callback=None) -> list:
+        dev = self.pipe_device(pipe)
         kwargs: dict[str, Any] = dict(
             height=size, width=size, num_inference_steps=steps,
-            generator=torch.Generator("cuda").manual_seed(seed),
+            generator=torch.Generator(dev).manual_seed(seed),
             output_type=output_type, callback_on_step_end=callback, return_dict=False,
         )
         if conditions.tensors:
-            kwargs["prompt_embeds"] = conditions.tensors[0].to("cuda")
+            kwargs["prompt_embeds"] = conditions.tensors[0].to(dev)
         out = pipe(**kwargs)
         images = out[0] if isinstance(out, (tuple, list)) else out
         return list(images) if isinstance(images, (list, tuple)) else [images]

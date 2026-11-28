@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import argparse
-
+from ..config import dtype_from_str
 from ..models import get_adapter
 from ..runtime.cache import build_prompt_embeds, build_weight_cache, dir_size
 from ..paths import cache_root
@@ -20,14 +19,14 @@ def add_parser(sub, name: str = "cache") -> None:
 
 def run(args) -> int:
     adapter = get_adapter(args.model)
+    dtype = dtype_from_str(args.dtype)
     if args.what in ("all", "weights"):
         if adapter.cache_spec is None:
             print(f"{adapter.name} 不需要权重缓存（原生精度即可）")
         else:
-            dst = build_weight_cache(adapter, src=args.src, force=args.force, dtype=args.dtype)
+            dst = build_weight_cache(adapter, src=args.src, force=args.force, dtype=dtype)
             print(f"权重缓存：{dst} ({dir_size(dst):.1f} GiB)")
     if args.what in ("all", "embeds"):
-        dtype = __import__("torch").bfloat16
         path = build_prompt_embeds(adapter, dtype=dtype, force=args.force)
         print(f"条件缓存：{path} ({path.stat().st_size / 2**20:.1f} MiB)")
     print(f"cache_root = {cache_root()}")

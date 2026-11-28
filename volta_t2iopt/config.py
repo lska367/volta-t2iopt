@@ -80,13 +80,13 @@ class OptimizerConfig:
                     model_dtype: torch.dtype | str | None = None,
                     device: str = "cuda") -> "OptimizerConfig":
         name = name or os.environ.get(ENV_PRESET, "auto")
-        mdt = dtype_from_str(model_dtype) if model_dtype is not None else torch.bfloat16
+        mdt = dtype_from_str(model_dtype) if model_dtype is not None else None
 
         if name == "auto":
             if capability is None:
                 from .capability import probe
                 capability = probe()
-            cfg = auto_config(capability, mdt, device=device)
+            cfg = auto_config(capability, mdt or torch.bfloat16, device=device)
         else:
             cfg = cls.from_toml(preset_path(name), model_dtype=mdt, preset_name=name)
             cfg.device = device
@@ -168,6 +168,13 @@ class OptimizerConfig:
             rows.append("notes       :")
             rows.extend(f"  · {n}" for n in self.notes)
         return "\n".join(rows)
+
+
+def preset_label(name: str) -> str:
+    """把 preset 名或 `.toml` 路径归一成安全的文件名片段（去目录与 `.toml` 后缀）。"""
+    if "/" in name or "\\" in name or name.endswith(".toml"):
+        return Path(name).stem
+    return name
 
 
 def preset_path(name: str) -> Path:

@@ -147,7 +147,7 @@ def load_conditions(adapter: ModelAdapter, prompt: str, *, dtype: torch.dtype | 
         raise FileNotFoundError(
             f"没有条件缓存 {embed_cache_path(adapter, dt)}；先跑："
             f"volta-t2iopt cache embeds --model {adapter.name}")
-    blob = torch.load(path, map_location="cpu", weights_only=False)
+    blob = torch.load(path, map_location="cpu", weights_only=True)
     key = prompt
     if key not in blob["embeds"]:
         from ..prompts import BY_NAME
@@ -165,11 +165,13 @@ def load_conditions(adapter: ModelAdapter, prompt: str, *, dtype: torch.dtype | 
 
 
 def prepare_conditions(pipe, adapter: ModelAdapter, prompt: str, *, use_cache: bool = True,
+                       dtype: torch.dtype | None = None,
                        device: str = "cuda") -> GenerationConditions:
     """优先用缓存；没有缓存就走 TE（要求 pipe 里有 TE）。"""
+    dt = dtype or getattr(adapter, "native_dtype", torch.bfloat16)
     if use_cache:
         try:
-            return load_conditions(adapter, prompt, dtype=torch.bfloat16, device=device)
+            return load_conditions(adapter, prompt, dtype=dt, device=device)
         except (FileNotFoundError, KeyError):
             pass
     if getattr(pipe, "text_encoder", None) is None:

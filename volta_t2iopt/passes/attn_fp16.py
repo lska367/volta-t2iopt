@@ -75,21 +75,25 @@ class AttentionFp16Pass(Pass):
         patched._vt2_attn_fp16 = True          # type: ignore[attr-defined]
         patched._vt2_orig = orig               # type: ignore[attr-defined]
 
+        seen: set[int] = set()
         n = 0
         for name, mod in list(sys.modules.items()):
-            if mod is not None and getattr(mod, "dispatch_attention_fn", None) is orig:
+            if mod is not None and id(mod) not in seen and getattr(mod, "dispatch_attention_fn", None) is orig:
+                seen.add(id(mod))
                 self._refs.append((mod, "dispatch_attention_fn", orig))
                 setattr(mod, "dispatch_attention_fn", patched)
                 n += 1
-        self._refs.append((attention_dispatch, "dispatch_attention_fn", orig))
-        attention_dispatch.dispatch_attention_fn = patched
+        if id(attention_dispatch) not in seen:
+            self._refs.append((attention_dispatch, "dispatch_attention_fn", orig))
+            attention_dispatch.dispatch_attention_fn = patched
+            n += 1
         self._module = attention_dispatch
 
         return PatchResult(
             pass_name=self.name, applied=True, modules=n,
-            details=dict(references_rewritten=n + 1,
+            details=dict(references_rewritten=n,
                          dispatch_module=getattr(attention_dispatch, "__name__", "?")),
-            notes=[f"替换了 {n + 1} 处引用（含 diffusers 自己的模块属性）",
+            notes=[f"替换了 {n} 处引用（含 diffusers 自己的模块属性）",
                    "sm_70 的 mem-efficient 后端只有 f16 版 cutlass fmha，"
                    "bf16 会 fallback 到 math 后端并转 fp32 走 SIMT GEMM"],
         )
@@ -100,8 +104,9 @@ class AttentionFp16Pass(Pass):
             if getattr(mod, attr, None) is patched or getattr(mod, attr, None) is not orig:
                 setattr(mod, attr, orig)
         # 兜底：apply 之后新 import 的模块也扫一遍
-        if patched is not None:
+        orig = getattr(patched, "_vt2_orig", None) if patched is not None else None
+        if patched is not None and orig is not None:
             for name, mod in list(sys.modules.items()):
                 if mod is not None and getattr(mod, "dispatch_attention_fn", None) is patched:
-                    setattr(mod, "dispatch_attention_fn", getattr(patched, "_vt2_orig", None))
+                    setattr(mod, "dispatch_attention_fn", orig)
         self._refs = []

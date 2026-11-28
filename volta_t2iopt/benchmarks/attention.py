@@ -10,20 +10,12 @@ import argparse
 
 import torch
 
+from ..runtime.timing import bench_cuda
+
 
 def bench(fn, reps: int = 3) -> float:
-    for _ in range(1):
-        fn()
-    torch.cuda.synchronize()
-    times = []
-    for _ in range(reps):
-        s, e = torch.cuda.Event(True), torch.cuda.Event(True)
-        s.record()
-        fn()
-        e.record()
-        torch.cuda.synchronize()
-        times.append(s.elapsed_time(e))
-    return sorted(times)[len(times) // 2]
+    ms, _ = bench_cuda(fn, warmup=1, reps=reps)
+    return ms
 
 
 def kernels_used(dtype: torch.dtype, shape, reps: int = 1) -> list[tuple[str, float]]:

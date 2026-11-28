@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import argparse
-
+from ..config import preset_label
 from ..paths import results_root
 from ..runtime.generate import generate
 from ..runtime.loader import load_optimized
@@ -16,6 +15,8 @@ def add_parser(sub, name: str = "validate") -> None:
     add_model_args(p)
     add_gate_args(p)
     p.add_argument("--runs", type=int, default=1)
+    p.add_argument("--warmup", type=int, default=0,
+                   help="预热轮数（不计入统计；重跑单次结果时建议 1）")
 
 
 def run(args) -> int:
@@ -24,11 +25,14 @@ def run(args) -> int:
     print(sess.summary())
     size = args.size or sess.adapter.default_size
     steps = args.steps or sess.adapter.default_steps
-    stem = f"val_{sess.adapter.name}_{args.preset}_{size}_{steps}step{args.tag}"
+    tag_part = f"_{args.tag}" if args.tag else ""
+    stem = f"val_{sess.adapter.name}_{preset_label(args.preset)}_{size}_{steps}step{tag_part}"
     res = generate(pipe, sess.adapter, prompt=args.prompt, size=size, steps=steps,
                    seed=args.seed, capture_latents=True, out_dir=args.out, stem=stem,
+                   runs=args.runs, warmup=args.warmup,
                    verbose=not args.quiet,
-                   extra_meta=dict(preset=args.preset, passes=[r.line() for r in sess.reports]))
+                   extra_meta=dict(kind="validate", preset=args.preset,
+                                   passes=[r.line() for r in sess.reports]))
     stem_path = res.files.get("json", stem).replace(".json", "")
 
     criteria = GateCriteria(min_ssim=args.min_ssim, max_rel_l2=args.max_rel_l2,

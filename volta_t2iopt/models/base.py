@@ -88,3 +88,13 @@ class ModelAdapter(ABC):
     # --- 展示 ---
     def default_path(self, root=None) -> Any:
         return (root or cache_root()) / (self.cache_dirname or self.source_dirname)
+
+    def pipe_device(self, pipe) -> torch.device:
+        """推断 pipeline 所在设备（支持多卡与 CPU 测试，不硬编码 cuda:0）。"""
+        dev = getattr(pipe, "device", None)
+        if dev is not None:
+            return torch.device(dev)
+        try:
+            return next(self.denoiser(pipe).parameters()).device
+        except Exception:
+            return torch.device("cuda" if torch.cuda.is_available() else "cpu")

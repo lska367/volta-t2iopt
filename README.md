@@ -28,7 +28,7 @@ V100 慢不是因为模型大，而是因为 **Volta 只有 fp16 张量核，没
 ```bash
 uv venv --python 3.11 .venv && source .venv/bin/activate
 uv pip install -e .            # 或 pip install -e .
-pytest -q                      # 62 个 CPU-only 用例（含能力决策、pass 幂等/回滚、门限）
+pytest -q                      # 100 个 CPU-only 用例（含能力决策、pass 幂等/回滚、计时口径、门限）
 ```
 
 > torch 要 2.8.0+cu128：**CUDA 13 / torch 2.9+ 的 wheel 已移除 Volta**，装上去 sm_70 只剩 PTX JIT。
@@ -38,8 +38,8 @@ pytest -q                      # 62 个 CPU-only 用例（含能力决策、pass
 ```bash
 volta-t2iopt probe --measure          # 这张卡缺什么？→ 推导出该开哪些 pass
 volta-t2iopt cache all                # 一次性：bf16 权重 + 文本条件缓存（跳过 7.5 GB 的 TE）
-volta-t2iopt bench --size 1024 --steps 9 --runs 2     # 优化档，端到端计时
-volta-t2iopt bench --preset noop --size 1024 --steps 9  # 基线（A/B）
+volta-t2iopt bench --size 1024 --steps 9              # 优化档：预热 1 + 测量 3，报中位数
+volta-t2iopt bench --compare noop v100_sm70 --size 1024 --steps 9   # A/B（每档独立子进程）
 volta-t2iopt validate --size 1024 --steps 9 --baseline results/val_..._noop_1024_9step
 volta-t2iopt profile --size 1024      # kernel 归因 + 逐层激活量级 + 干净墙钟
 volta-t2iopt report                   # 汇总已落盘的结果
@@ -72,8 +72,8 @@ sess.revert()                                    # 一键回到基线
 
 注意第一个 pass 的**关键设计**：k 不能在加载时定死。同一个 `noise_refiner.1.feed_forward.w2`，
 输入 |max| 在 1024² 下是 5824、在 512² 下是 **25472**，而且同一 run 里后续 step 还会涨。
-所以 k 由 `|x|max · rowsum(W)` 在 GPU 上现算（一次 `amax` 归约，不回 host、不产生同步）——
-用严格上界换取永不溢出。
+所以 k 由 `|x|max · max(rowsum(W), 1)` 在 GPU 上现算（一次 `amax` 归约，不回 host、不产生同步）——
+同时约束缩放后输入与输出上界，换取永不溢出。
 
 ## 组织方式
 
@@ -84,7 +84,7 @@ volta_t2iopt/
 ├── presets/          # v100_sm70（=final）| s3 | s2 | noop（A/B 用）
 ├── passes/           # base（契约）+ hybrid_linear | attn_fp16 | decoder_fp16
 ├── models/           # zimage | sdxl | generic —— 新模型只加一个文件，pass 层不动
-├── runtime/          # loader / cache / timing（CUDA event 口径）/ generate
+├── runtime/          # loader / cache / timing（CUDA event 口径）/ env（GPU 状态留痕）/ generate
 ├── analysis/         # kernel 分类、逐层激活统计、profiler、报表
 ├── validate/         # metrics（SSIM/relL2）+ gate（PASS/FAIL）
 ├── benchmarks/       # 分项证据：gemm / prescale / attention / vae / gemm-error
@@ -104,6 +104,10 @@ pass 之间不互相调用，只认 `Context`；`session` 是唯一知道顺序�
   （真实 5.26 s），因为 callback 只覆盖 forward *之间*，最后一次 forward 漏进了 VAE 桶。
 - **profiler 会伪造空转**：同一档位要同时记"挂 profiler"和"干净"两个 forward 时间。
   S3 档曾显示 16.5% 空转，去掉 profiler 后 kernel 4.56 s ≈ 整 forward 4.58 s —— CUDA Graph 因此被否决。
+- **延迟要预热、要重复、要留痕**：默认 `--warmup 1 --repeats 3`，报中位数 + 离散度；
+  同时落盘 SM 时钟/功耗/温度/降频位与 torch/cudnn 开关（`gpu_*`、`env` 字段）。
+  单次测量、空闲时钟（V100 135 MHz）、降频状态下的数字都不进结论。详见
+  [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md)。
 
 ## 复现质量与性能
 
@@ -121,13 +125,20 @@ volta-t2iopt validate --preset noop --path /path/to/z-image-turbo \
 volta-t2iopt matrix --presets noop s2 s3 v100_sm70 --sizes 512 768 1024 --steps 2
 ```
 
-本次重构后用本库重跑（V100-32GB，2026-11-13）：
+本次重构后用本库重跑（V100-32GB，2026-11-13）——单次口径：
 `1024²/9 步 41.72 s | 4537 ms/forward | VAE 0.89 s | 峰值 14.13 GiB` —— 与脚本时代的 42.3 s / 4587 ms / 14.1 GiB 一致。
 512²/2 步 A/B：`6002 ms/fwd + VAE 1.29 s`（noop）→ `1099 ms/fwd + VAE 0.21 s`（v100_sm70）。
+
+补上预热 + 3 轮重复（`bench` 默认口径，2026-11-14）：
+`1024²/9 步 41.98 s 中位（±0.24%，min 41.90 / max 42.14）| 4565 ms/fwd | VAE 0.89 s | 峰值 14.10 GiB（reserved 17.47）`；
+测量时 SM 1357/1380 MHz、49 °C、功耗 38 W。同一口径下的 512²/2 步 A/B：
+noop `5873 ms/fwd` → v100_sm70 `1105 ms/fwd`（**5.31×**，端到端 13.01 → 2.43 s）。
+原始记录：`results/bench_z-image-turbo_v100_sm70_1024_9step_n3.json`。
 
 ## 文档
 
 - [`docs/EVIDENCE.md`](docs/EVIDENCE.md) —— 实测记录：V100 上现代文生图模型能不能用、选型结论、踩过的坑
+- [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md) —— bench 的测量口径：预热/重复/中位数、GPU 状态留痕、已知边界
 - [`docs/OPTIMIZATION_PLAN.md`](docs/OPTIMIZATION_PLAN.md) —— 完整分阶段方案与逐项实测账（含被实测否决的选项）
 - [`docs/PROFILE_RESULTS.md`](docs/PROFILE_RESULTS.md) —— profile 快照：4 档 × 3 分辨率 × 逐 kernel / 逐层 / 微基准
 - [`docs/DESIGN.md`](docs/DESIGN.md) —— 架构、pass 契约、新增模型/pass 的步骤

@@ -102,3 +102,39 @@ def test_inapplicable_pass_reports_reason():
     sess.model_dtype = torch.float16     # 非 bf16 → attn pass 不适用
     sess.apply()
     assert not sess.reports[0].applied and sess.reports[0].reason
+
+
+def test_session_sets_pass_result_and_clears_reports_on_revert():
+    sess, _ = make_session(hybrid_linear=True)
+    sess.apply()
+    assert sess._passes["hybrid_linear"].applied is True
+    assert len(sess.reports) == 1
+    sess.revert()
+    assert sess.reports == []
+    sess.apply()
+    assert len(sess.reports) == 1
+
+
+def test_load_optimized_forwards_device(monkeypatch):
+    from volta_t2iopt.runtime import loader
+
+    seen: dict[str, object] = {}
+
+    class DummyAdapter:
+        name = "dummy"
+        native_dtype = torch.bfloat16
+
+        def load(self, **kw):
+            seen["load_device"] = kw["device"]
+            return object()
+
+    monkeypatch.setattr(loader, "get_adapter", lambda _m: DummyAdapter())
+    monkeypatch.setattr(loader.OptimizerConfig, "from_preset",
+                        classmethod(lambda cls, *a, **k: OptimizerConfig(preset="noop", device=k["device"])))
+    import volta_t2iopt.session as sess_mod
+    monkeypatch.setattr(sess_mod, "optimize",
+                        lambda pipe, **kw: (seen.setdefault("opt_device", kw["device"]), "sess")[1])
+
+    _pipe, _sess = loader.load_optimized("dummy", preset="noop", device="cuda:2")
+    assert seen["load_device"] == "cuda:2"
+    assert seen["opt_device"] == "cuda:2"

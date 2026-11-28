@@ -46,5 +46,5 @@ def load_optimized(model: str | ModelAdapter = "z-image-turbo", *, preset: str =
     pipe = adapter.load(path=path, model_dtype=cfg.model_dtype,
                         decoder_dtype=cfg.effective_decoder_dtype(), device=device,
                         with_text_encoder=with_text_encoder, verbose=verbose)
-    session = optimize(pipe, config=cfg, adapter=adapter, measure=measure)
+    session = optimize(pipe, config=cfg, adapter=adapter, device=device, measure=measure)
     return pipe, session

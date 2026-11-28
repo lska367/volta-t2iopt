@@ -67,3 +67,42 @@ def test_latency_ratio_is_checked_when_requested():
     gate = check_gate(base, slow, crit)
     assert gate.metrics["latency_ratio"] == "0.700×"
     assert gate.passed
+
+
+def test_check_gate_reads_latency_from_run_result():
+    from volta_t2iopt.runtime.generate import RunResult
+    from volta_t2iopt.runtime.timing import StageTiming, summarize_runs
+
+    img = np.ones((16, 16, 3), dtype=np.float32)
+    t_base = StageTiming(total_ms=2000.0, denoise_ms=2000.0, forwards=2)   # 1000 ms/fwd
+    t_cand = StageTiming(total_ms=1200.0, denoise_ms=1200.0, forwards=2)   # 600 ms/fwd
+    base = RunResult(image=img, latents=torch.ones(1, 2), timing=t_base)
+    cand = RunResult(image=img, latents=torch.ones(1, 2), timing=t_cand)
+    gate = check_gate(base, cand, GateCriteria(max_latency_ratio=0.7))
+    assert gate.metrics["latency_ratio"] == "0.600×"
+    assert gate.passed
+
+    # 有多轮 stats 时优先取中位数
+    cand_multi = RunResult(
+        image=img, latents=torch.ones(1, 2),
+        timing=StageTiming(total_ms=1800.0, denoise_ms=1800.0, forwards=2),
+        stats=summarize_runs([t_cand, t_cand, StageTiming(total_ms=1800.0, denoise_ms=1800.0, forwards=2)]),
+    )
+    gate_multi = check_gate(base, cand_multi, GateCriteria(max_latency_ratio=0.7))
+    assert gate_multi.metrics["latency_ratio"] == "0.600×"
+    assert gate_multi.passed
+
+
+def test_compare_files_handles_dotted_stem(tmp_path):
+    import json
+    from PIL import Image
+    from volta_t2iopt.validate.gate import compare_files
+
+    for name in ("val_v1.2", "val_v1.3"):
+        Image.new("RGB", (16, 16), (120, 130, 140)).save(tmp_path / f"{name}.png")
+        torch.save(torch.ones(1, 4), tmp_path / f"{name}.latent.pt")
+        (tmp_path / f"{name}.json").write_text(json.dumps({"ms_per_fwd": 100.0}))
+
+    gate = compare_files(tmp_path / "val_v1.2", tmp_path / "val_v1.3")
+    assert gate.passed
+    assert "ssim" in gate.metrics and "latent_rel_l2" in gate.metrics

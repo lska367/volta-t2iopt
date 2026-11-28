@@ -29,8 +29,9 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""示例：
   volta-t2iopt probe --measure                     # 这台卡到底缺什么
-  volta-t2iopt bench --preset auto --size 1024      # 端到端计时出图
-  volta-t2iopt bench --preset noop --size 1024      # 基线（A/B）
+  volta-t2iopt bench --preset auto --size 1024      # 预热 + 3 轮计时（中位数）
+  volta-t2iopt bench --compare noop v100_sm70 --size 1024 --steps 9   # A/B（每档一个子进程）
+  volta-t2iopt report --compare                     # 已落盘结果的 A/B 表
   volta-t2iopt validate --preset v100_sm70 --baseline results/val_... --fp32-ref results/val_...
   volta-t2iopt profile --preset v100_sm70 --size 1024
   volta-t2iopt matrix --presets noop v100_sm70 --sizes 512 1024

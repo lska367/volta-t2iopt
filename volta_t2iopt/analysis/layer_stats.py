@@ -21,6 +21,7 @@ class LinearStats:
     def __init__(self) -> None:
         self.rows: list[dict] = []
         self._pending: dict[int, tuple[str, torch.Tensor]] = {}
+        self._handles: list = []
         self.enabled = True
 
     def _pre(self, name: str, mod: torch.nn.Module, args: tuple) -> None:
@@ -55,10 +56,20 @@ class LinearStats:
         for name, mod in module.named_modules():
             if isinstance(mod, torch.nn.Linear):
                 full = f"{base}.{name}" if base else name
-                mod.register_forward_pre_hook(lambda m, a, n=full: self._pre(n, m, a))
-                mod.register_forward_hook(lambda m, a, o, n=full: self._post(n, m, a, o))
+                self._handles.append(
+                    mod.register_forward_pre_hook(lambda m, a, n=full: self._pre(n, m, a)))
+                self._handles.append(
+                    mod.register_forward_hook(lambda m, a, o, n=full: self._post(n, m, a, o)))
                 n += 1
         return n
+
+    def remove(self) -> None:
+        """卸载所有已注册的 hook，避免在模型上永久残留引用与开销。"""
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
+        self._pending.clear()
+        self.enabled = False
 
 
 def recommend_k(rows: list[dict], out_limit: float = OUT_LIMIT) -> list[dict]:

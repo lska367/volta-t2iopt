@@ -1,9 +1,19 @@
-"""把落盘的 JSON 汇总成表（终端 / markdown 两种）。"""
+"""把落盘的 JSON 汇总成表（终端 / markdown 两种）。
+
+两条口径（都是被错误报表教出来的）：
+
+1. **别把不同 kind 的结果混进同一张表**。`results/` 里同时躺着 profile、bench、validate、
+   微基准的产物；早期报表把 `val_*.json` 既按模式匹配又按 `*.json` 再加载一遍，
+   同一行会打印两遍（已修）。现在靠 `kind` 字段过滤，缺 `kind` 的老产物按"legacy"标出。
+2. **延迟取中位数，并展示离散度**。单次测量的数字不能直接进结论；`latency` 段
+   （见 `runtime/timing.summarize_runs`）才带 n / min / max / rsd。
+"""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Iterable
 
 
 def render_markdown_table(rows: list[dict], columns: list[str]) -> str:
@@ -16,16 +26,163 @@ def render_markdown_table(rows: list[dict], columns: list[str]) -> str:
 
 
 def load_jsons(directory: Path | str, pattern: str = "*.json") -> list[dict]:
-    rows = []
+    """读目录下的 JSON；同一个文件只出现一次（按 `file` 去重）。"""
+    rows: list[dict] = []
+    seen: set[str] = set()
     for f in sorted(Path(directory).glob(pattern)):
+        if f.name in seen:
+            continue
+        seen.add(f.name)
         try:
             blob = json.loads(f.read_text())
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             continue
         if isinstance(blob, dict):
             blob.setdefault("file", f.name)
-        rows.append(blob)
+            rows.append(blob)
     return rows
+
+
+def filter_kind(rows: Iterable[dict], kinds: Iterable[str] | None = None,
+                *, legacy: bool = False) -> list[dict]:
+    """按 `kind` 过滤；`legacy=True` 时把没有 `kind` 字段的老产物一起放进来。"""
+    want = set(kinds) if kinds else None
+    out = []
+    for r in rows:
+        k = r.get("kind")
+        if k is None:
+            if legacy:
+                out.append(r)
+            continue
+        if want is None or k in want:
+            out.append(r)
+    return out
+
+
+# --- 延迟字段的统一读取 ---
+def latency_value(row: dict, key: str = "ms_per_fwd", which: str = "median") -> float | None:
+    """优先读 `latency.<key>.<which>`（多次测量），退回旧的扁平字段（单次测量）。"""
+    lat = row.get("latency")
+    if isinstance(lat, dict):
+        cell = lat.get(key)
+        if isinstance(cell, dict) and cell.get(which) is not None:
+            return float(cell[which])
+    val = row.get(key)
+    if isinstance(val, (int, float)):
+        return float(val)
+    return None
+
+
+def measurement_count(row: dict) -> int:
+    lat = row.get("latency")
+    if isinstance(lat, dict) and lat.get("n"):
+        return int(lat["n"])
+    return 1
+
+
+def _spread(row: dict) -> tuple[float | None, float | None, float | None]:
+    lat = (row.get("latency") or {}).get("ms_per_fwd") or {}
+    if not isinstance(lat, dict) or not lat:
+        return None, None, None
+    return lat.get("rsd_pct"), lat.get("min"), lat.get("max")
+
+
+def _clock(row: dict) -> tuple[float | None, float | None, str]:
+    """时钟 / 满频百分比 / 降频位（原始事实，不在报表层解释）。"""
+    snap = (row.get("gpu_during") or row.get("gpu_after") or row.get("gpu_before") or {})
+    if not isinstance(snap, dict) or not snap.get("available"):
+        return None, None, "-"
+    thr = snap.get("throttled") or []
+    return (snap.get("sm_clock_mhz"), snap.get("clock_pct"),
+            "-" if not thr else "+".join(_THR_SHORT.get(x, x) for x in thr))
+
+
+_THR_SHORT = {"hw_slowdown": "hwslow", "hw_power_brake": "pwrbrk", "sw_power_cap": "swcap",
+              "sw_thermal": "swtherm", "hw_thermal": "hwtherm", "app_clocks": "appclk",
+              "gpu_idle": "idle", "sync_boost": "sync", "display_clock": "disp"}
+
+
+def bench_row_kind(row: dict) -> str:
+    return str(row.get("kind") or ("legacy" if "mode" in row else "?"))
+
+
+def bench_table(rows: list[dict]) -> str:
+    """端到端结果对照：preset × 分辨率 × 延迟（中位数 ± 离散度）× 质量指标。"""
+    rows = [r for r in rows if ("total_ms" in r or "latency" in r) and "size" in r]
+    if not rows:
+        return "没有可汇总的端到端结果"
+    rows.sort(key=lambda r: (-int(r.get("size") or 0), -int(r.get("steps") or 0),
+                             latency_value(r, "ms_per_fwd") or 1e18,
+                             str(r.get("preset") or "")))
+    head = (f"{'preset':11s} {'model':14s} {'px':>5s} {'step':>4s} {'n':>2s} "
+            f"{'总 s':>7s} {'ms/fwd':>7s} {'±%':>5s} {'min–max':>13s} "
+            f"{'VAE s':>6s} {'峰值GiB':>7s} {'SM MHz':>7s} {'满频%':>5s} {'thr位':>15s} {'src':>7s}")
+    lines = [head]
+    for r in rows:
+        med = latency_value(r, "ms_per_fwd")
+        total = latency_value(r, "end_to_end_ms") or latency_value(r, "total_ms")
+        vae = latency_value(r, "vae_ms")
+        peak = latency_value(r, "peak_gib", "max") or latency_value(r, "peak_gib")
+        rsd, lo, hi = _spread(r)
+        clock, pct, thr = _clock(r)
+        lines.append(
+            f"{str(r.get('preset') or r.get('mode') or '?'):11s} "
+            f"{str(r.get('model', '?')):14s} {int(r.get('size') or 0):5d} "
+            f"{int(r.get('steps') or 0):4d} {measurement_count(r):2d} "
+            f"{(total or 0) / 1000:7.2f} {(med or 0):7.0f} "
+            f"{('-' if rsd is None else f'{rsd:5.1f}')} "
+            f"{('-' if lo is None else f'{lo:.0f}–{hi:.0f}'):>13s} "
+            f"{(vae or 0) / 1000:6.2f} {(peak or 0):7.2f} "
+            f"{('' if clock is None else f'{clock:7.0f}')} "
+            f"{('' if pct is None else f'{pct:5.0f}')} {thr:>15s} {bench_row_kind(r):>7s}")
+    if any(measurement_count(r) < 3 for r in rows):
+        lines.append("注：n < 3 的行没有统计意义，只能当冒烟测试；结论行要求 n ≥ 3。")
+    return "\n".join(lines)
+
+
+def compare_table(rows: list[dict], baseline: str | None = None) -> str:
+    """A/B 对照：以 baseline（默认第一行）为 1.00×，比较每 forward 与端到端。"""
+    rows = [r for r in rows if latency_value(r, "ms_per_fwd") is not None]
+    if not rows:
+        return "没有可对比的 bench 结果"
+    # 同一档有多条记录（不同时间跑的）时只留测量次数最多的那条
+    picked: dict[str, dict] = {}
+    for r in rows:
+        key = str(r.get("preset") or r.get("mode") or "?")
+        if key not in picked or measurement_count(r) > measurement_count(picked[key]):
+            picked[key] = r
+    rows = list(picked.values())
+    base = None
+    if baseline:
+        base = next((r for r in rows if str(r.get("preset")) == baseline), None)
+    base = base or rows[0]
+    base_ms = latency_value(base, "ms_per_fwd") or 1.0
+    base_total = latency_value(base, "end_to_end_ms") or latency_value(base, "total_ms") or 1.0
+
+    head = (f"{'preset':12s} {'ms/fwd':>7s} {'±%':>5s} {'加速':>7s} "
+            f"{'端到端 s':>8s} {'加载 s':>6s} {'VAE s':>6s} {'峰值GiB':>7s} {'SM MHz':>7s} {'满频%':>5s} "
+            f"{'thr位':>15s} {'n':>2s}")
+    lines = [head]
+    for r in rows:
+        med = latency_value(r, "ms_per_fwd") or 0.0
+        total = latency_value(r, "end_to_end_ms") or latency_value(r, "total_ms") or 0.0
+        rsd, _lo, _hi = _spread(r)
+        clock, pct, thr = _clock(r)
+        mark = " ←基准" if r is base else ""
+        speedup = f"{base_ms / med:6.2f}×" if med > 0 else "    n/a"
+        lines.append(
+            f"{str(r.get('preset', '?')):12s} {med:7.0f} "
+            f"{('-' if rsd is None else f'{rsd:5.1f}')} "
+            f"{speedup} {total / 1000:8.2f} "
+            f"{float(r.get('load_s') or 0):6.1f} "
+            f"{(latency_value(r, 'vae_ms') or 0) / 1000:6.2f} "
+            f"{(latency_value(r, 'peak_gib', 'max') or 0):7.2f} "
+            f"{('' if clock is None else f'{clock:7.0f}')} "
+            f"{('' if pct is None else f'{pct:5.0f}')} {thr:>15s} {measurement_count(r):2d}"
+            f"{mark}")
+    lines.append(f"基准：{base.get('preset')}（{base_ms:.0f} ms/fwd，"
+                 f"端到端 {base_total / 1000:.2f} s）；加速按每 forward 中位数算。")
+    return "\n".join(lines)
 
 
 def suite_table(rows: list[dict]) -> str:
@@ -47,19 +204,5 @@ def suite_table(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def bench_table(rows: list[dict]) -> str:
-    """端到端结果对照：preset × 分辨率 × 总时间 × 每 forward × 质量指标。"""
-    rows = [r for r in rows if "total_ms" in r]
-    if not rows:
-        return "没有可汇总的端到端结果"
-    rows.sort(key=lambda r: (-int(r.get("size", 0)), str(r.get("preset", ""))))
-    head = (f"{'preset':10s} {'模型':14s} {'分辨率':>6s} {'步数':>4s} {'总 s':>7s} "
-            f"{'ms/fwd':>8s} {'VAE s':>6s} {'峰值GiB':>7s} {'std':>5s} NaN")
-    lines = [head]
-    for r in rows:
-        lines.append(f"{str(r.get('preset', '?')):10s} {str(r.get('model', '?')):14s} "
-                     f"{int(r.get('size', 0)):6d} {int(r.get('steps', 0)):4d} "
-                     f"{r.get('total_ms', 0) / 1000:7.2f} {r.get('ms_per_fwd', 0):8.0f} "
-                     f"{r.get('vae_ms', 0) / 1000:6.2f} {r.get('peak_gib', 0):7.2f} "
-                     f"{r.get('img_std', 0):5.3f} {'YES' if r.get('img_nan') else 'no'}")
-    return "\n".join(lines)
+__all__ = ["render_markdown_table", "load_jsons", "filter_kind", "latency_value",
+           "measurement_count", "bench_table", "compare_table", "suite_table"]

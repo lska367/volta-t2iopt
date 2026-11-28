@@ -84,7 +84,8 @@ class ZImageAdapter(ModelAdapter):
 
     def run(self, pipe, conditions: GenerationConditions, *, size: int, steps: int,
             seed: int = 0, output_type: str = "pil", callback=None) -> list:
-        tensors = [t.to("cuda") if t.device.type == "cpu" else t for t in conditions.tensors]
+        dev = self.pipe_device(pipe)
+        tensors = [t.to(dev) if t.device != dev else t for t in conditions.tensors]
         out = pipe(
             prompt=None,
             prompt_embeds=tensors,
@@ -92,7 +93,7 @@ class ZImageAdapter(ModelAdapter):
             width=size,
             num_inference_steps=steps,
             guidance_scale=self.default_guidance,
-            generator=torch.Generator("cuda").manual_seed(seed),
+            generator=torch.Generator(dev).manual_seed(seed),
             output_type=output_type,
             callback_on_step_end=callback,
             return_dict=False,

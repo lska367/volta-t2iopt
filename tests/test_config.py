@@ -59,3 +59,23 @@ def test_dtype_roundtrip():
 def test_describe_mentions_every_pass():
     text = OptimizerConfig.from_preset("v100_sm70", model_dtype="bfloat16").describe()
     assert "hybrid_linear" in text and "decoder=" in text
+
+
+def test_from_preset_respects_toml_dtype_when_model_dtype_omitted(tmp_path):
+    p = tmp_path / "fp16_custom.toml"
+    p.write_text('[model]\ndtype = "float16"\ndecoder_dtype = "float16"\n')
+    cfg = OptimizerConfig.from_preset(str(p))
+    assert cfg.model_dtype == torch.float16
+    assert cfg.effective_decoder_dtype() == torch.float16
+    # 显式传入 model_dtype 时才覆盖 TOML
+    cfg_override = OptimizerConfig.from_preset(str(p), model_dtype="float32")
+    assert cfg_override.model_dtype == torch.float32
+
+
+def test_preset_label_sanitizes_toml_paths_and_preserves_dots():
+    from volta_t2iopt.config import preset_label
+
+    assert preset_label("v100_sm70") == "v100_sm70"
+    assert preset_label("v1.2") == "v1.2"
+    assert preset_label("./configs/my_preset.toml") == "my_preset"
+    assert preset_label("custom.toml") == "custom"

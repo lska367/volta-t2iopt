@@ -150,11 +150,16 @@ def compare_files(base_stem: str | Path, cand_stem: str | Path,
     b: dict = {}
     c: dict = {}
     for tag, stem, slot in (("base", base, b), ("cand", cand, c)):
-        png, pt, js = stem.with_suffix(".png"), stem.with_suffix(".latent.pt"), stem.with_suffix(".json")
+        prefix = str(stem)
+        for ext in (".latent.pt", ".json", ".png"):
+            if prefix.endswith(ext):
+                prefix = prefix[: -len(ext)]
+                break
+        png, pt, js = Path(f"{prefix}.png"), Path(f"{prefix}.latent.pt"), Path(f"{prefix}.json")
         if png.exists():
             slot["image"] = Image.open(png).convert("RGB")
         if pt.exists():
-            slot["latents"] = torch.load(pt, map_location="cpu", weights_only=False)
+            slot["latents"] = torch.load(pt, map_location="cpu", weights_only=True)
         if js.exists():
             meta = json.loads(js.read_text())
             slot["timing"] = meta
@@ -183,8 +188,17 @@ def _field(obj, name: str, nested: str | None = None):
 
 
 def _timing(val, obj, key: str) -> float:
+    stats = _field(obj, "stats") or _field(obj, "latency")
+    if isinstance(stats, dict):
+        cell = stats.get(key)
+        if isinstance(cell, dict) and cell.get("median") is not None:
+            return float(cell["median"])
     if isinstance(val, dict):
         return float(val.get(key) or 0.0)
+    if val is not None:
+        attr = getattr(val, key, None)
+        if attr is not None:
+            return float(attr)
     if isinstance(obj, dict) and key in obj:
         return float(obj[key] or 0.0)
     return 0.0

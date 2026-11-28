@@ -115,3 +115,23 @@ def test_unsafe_weight_is_skipped_not_crashing():
         model[0].weight.fill_(70000.0)   # 超出 fp16 上限
     undo, skipped = replace_linears(model)
     assert undo == [] and len(skipped) == 1
+
+
+def test_prescale_prevents_input_overflow_when_rowsum_below_one():
+    """权重很小（rowsum < 1 或全零）但输入超 fp16 上限时，也必须预缩放避免 inf / 0·inf=nan。"""
+    torch.manual_seed(7)
+    x = (torch.randn(16, 64) * 1e5).bfloat16()   # |x|max > 65504
+    w_small = (torch.randn(32, 64) * 1e-4).bfloat16()
+    layer_small = HybridLinear(w_small, None)
+    assert layer_small.rowsum < 1.0
+    assert required_k(x.abs().max().item(), layer_small.rowsum) > 0
+    out_small = layer_small(x)
+    assert torch.isfinite(out_small).all()
+    assert _rel(out_small, x.float() @ w_small.float().T) < 1e-2
+
+    w_zero = torch.zeros(32, 64, dtype=torch.bfloat16)
+    layer_zero = HybridLinear(w_zero, None)
+    assert layer_zero.rowsum == 0.0
+    out_zero = layer_zero(x)
+    assert torch.isfinite(out_zero).all()
+    assert torch.equal(out_zero, torch.zeros_like(out_zero))

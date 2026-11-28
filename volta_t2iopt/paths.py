@@ -5,13 +5,13 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-# 模型缓存根：本机放在 /home/lskam/models，先用环境变量覆盖
+# 模型缓存根：默认 ~/models，可用环境变量覆盖
 CACHE_ENV = "VOLTA_T2IOPT_CACHE"
 OUT_ENV = "VOLTA_T2IOPT_OUT"
 
 
 def cache_root() -> Path:
-    return Path(os.environ.get(CACHE_ENV, "/home/lskam/models"))
+    return Path(os.environ.get(CACHE_ENV) or (Path.home() / "models"))
 
 
 def results_root() -> Path:

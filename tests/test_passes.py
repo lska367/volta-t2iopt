@@ -110,3 +110,18 @@ def test_decoder_pass_casts_and_reverts_to_original_dtype():
 def test_registry_has_expected_passes():
     for name in ("hybrid_linear", "attn_fp16", "decoder_fp16"):
         assert get_pass(name).name == name
+
+
+def test_attn_pass_does_not_double_count_dispatch_module():
+    from volta_t2iopt.passes.attn_fp16 import AttentionFp16Pass
+
+    ctx = make_ctx(torch.nn.Identity(), attn_fp16=PassConfig(True))
+    p = AttentionFp16Pass(ctx)
+    rep = p.apply()
+    try:
+        assert rep.applied
+        assert rep.modules == rep.details["references_rewritten"]
+        assert len(p._refs) == rep.modules
+        assert len({id(m) for m, _, _ in p._refs}) == len(p._refs)
+    finally:
+        p.revert()

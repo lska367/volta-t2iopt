@@ -11,9 +11,11 @@
 from __future__ import annotations
 
 import argparse
-import subprocess
 
 import torch
+
+from ..runtime.env import clock_line, gpu_snapshot
+from ..runtime.timing import bench_cuda
 
 # Z-Image transformer: dim=3840, ffn=10240, n_heads=30, tokens=64*64（1024² 输入）
 SHAPES = [
@@ -25,29 +27,14 @@ SHAPES = [
 
 
 def clocks() -> str:
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=clocks.sm,power.draw,utilization.gpu",
-             "--format=csv,noheader"], capture_output=True, text=True, timeout=5).stdout.strip()
-        return out or "n/a"
-    except Exception:  # pragma: no cover
-        return "n/a"
+    snap = gpu_snapshot()
+    return clock_line(snap, "GPU") if snap.get("available") else "n/a"
 
 
 def bench(fn, reps: int) -> float:
     """返回毫秒（中位数）。"""
-    for _ in range(2):
-        fn()
-    torch.cuda.synchronize()
-    times = []
-    for _ in range(reps):
-        s, e = torch.cuda.Event(True), torch.cuda.Event(True)
-        s.record()
-        fn()
-        e.record()
-        torch.cuda.synchronize()
-        times.append(s.elapsed_time(e))
-    return sorted(times)[len(times) // 2]
+    ms, _ = bench_cuda(fn, warmup=2, reps=reps)
+    return ms
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -68,7 +55,8 @@ def main(argv: list[str] | None = None) -> int:
                             ("bf16 (sm70 模拟)", "bf16"), ("fp32 sgemm", "fp32")):
             if kind in ("fp16", "fp16nacc"):
                 x, w = x32.half(), w32.half()
-                torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = kind == "fp16"
+                # allow_fp16_reduced_precision_reduction=False 才是 fp32 累加 (+fp32acc)
+                torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = (kind != "fp16")
                 fn = lambda x=x, w=w: x @ w.T  # noqa: E731
             elif kind == "bf16":
                 x, w = x32.bfloat16(), w32.bfloat16()
@@ -88,7 +76,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"\nclock after: {clocks()}")
     print("\n汇总（各形状 TFLOPS，末列=相对 fp16 的中位倍数）")
-    base = sorted(rows.get("fp16 +fp32acc", [1.0]))[0]
+    fp16_vals = sorted(rows.get("fp16 +fp32acc", [1.0]))
+    base = fp16_vals[len(fp16_vals) // 2]
     for label, vals in rows.items():
         med = sorted(vals)[len(vals) // 2]
         print(f"  {label:18s} " + " ".join(f"{v:6.2f}" for v in vals) +

@@ -61,7 +61,7 @@ class Pass:
 
 `hybrid_linear` 默认**不保留**原 bf16 权重：11.7 GiB 的 bf16 transformer 与 5.9 GiB 的 fp16 同时驻留，
 会让峰值显存从 12.3 GiB 涨到 23.9 GiB（实测），32 GB 卡上 1024² 就没余量了。
-因此 `revert()` 会用 fp16 权重重建 `nn.Linear`（等价到 bf16 舍入精度）。
+因此 `revert()` 通过 `device="meta"` 直接用 fp16 权重重建 `nn.Linear`（等价到 bf16 舍入精度，避免在 CPU 上分配临时 fp32 权重）。
 显存充裕、或做需要精确回滚的实验时，传 `keep_originals = true`（preset 里可配）。
 
 ## 适配器（`models/`）
@@ -81,18 +81,18 @@ class ModelAdapter:
 
 ## 计时口径（`runtime/timing.py`）
 
-- 每步用 CUDA event 在 `callback_on_step_end` 打点；
+- 每步用 CUDA event 在 `callback_on_step_end` 打点，读取事件与墙钟前先 `torch.cuda.synchronize()`（保证 `output_type="latent"` 口径一致）；
 - **VAE 单独包住 `vae.decode`**：`denoise = total − vae`，绝不用"总数 − 每步间隔之和"
   （callback 不覆盖最后一次 forward，这个错误曾把 VAE 记成 30.5 s，真实 5.26 s）；
-- 没有 CUDA 时自动退回 `perf_counter`，所以计时逻辑本身可以在 CPU 上被测。
+- 微基准测速统一复用 `bench_cuda()`；没有 CUDA 时 `Mark` 自动退回 `perf_counter`，所以计时逻辑本身可以在 CPU 上被测。
 
 ## 分析（`analysis/`）
 
 | 模块 | 干什么 | 口径要点 |
 |---|---|---|
 | `trace.py` | chrome trace → kernel 分类统计 | 只算 `ph=X, cat=kernel`；attention 先判（`fmha_*_sm70` 里同时有 `cutlass` 和 `sm70`，先判 GEMM 会错桶） |
-| `layer_stats.py` | 逐层 `|x|max / |out|max / rowsum` → 需要多少 k | 只能在未替换的模型上用（替换后不是 `nn.Linear`） |
-| `profiler.py` | 第一次 forward 挂 profiler，第二次记干净墙钟 | 空转率会被 profiler 放大，只能用来判断"值不值得挖" |
+| `layer_stats.py` | 逐层 `|x|max / |out|max / rowsum` → 需要多少 k | 只能在未替换的模型上用（替换后不是 `nn.Linear`）；结束后通过 `remove()` 彻底卸载 hook |
+| `profiler.py` | 第一次 forward 挂 profiler，第二次记干净墙钟 | 空转率会被 profiler 放大，只能用来判断"值不值得挖"；`try/finally` 保证异常也恢复 forward 与 hook |
 | `report.py` | 汇总 JSON → 终端/markdown 表 | — |
 
 ## 验收（`validate/`）
@@ -120,9 +120,9 @@ class ModelAdapter:
 
 | 层 | 方式 | 现状 |
 |---|---|---|
-| 决策 / 配置 / pass 契约 / 指标 / 分类 / 计时 | CPU-only pytest，不加载模型 | 62 个用例 |
-| 端到端 | `volta-t2iopt bench --size 512 --steps 2`（约 20 s） | 手工，见 README |
+| 决策 / 配置 / pass 契约 / 指标 / 分类 / 计时 / 报表 | CPU-only pytest，不加载模型 | 100 个用例 |
+| 端到端 | `volta-t2iopt bench --size 512 --steps 2`（约 30 s，含预热 + 3 轮） | 手工，见 README |
 | 质量 | `validate --fp32-ref` + gate | 手工，需 fp32 权重 |
-| 性能回归 | 同一台机器上 `bench` 两次取最后一次（热缓存） | 手工 |
+| 性能回归 | `bench --compare noop v100_sm70 --assert-min-speedup 5.0`（每档独立子进程） | 手工 |
 
 不做假 CI：这个仓库的 GPU 测试是"人跑一次、把数字写进文档"，因为唯一一块 V100 是共享的。
