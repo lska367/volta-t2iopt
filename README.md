@@ -173,7 +173,9 @@ with vt.optimize(pipe, preset="auto") as sess:
 
 **为什么必须在线计算预缩放因子 $k$**：同一层 `noise_refiner.1.feed_forward.w2` 的输入激活幅值在 `1024²` 下为 `5824`，在 `512²` 下飙升至 `25472`，且同一次采样中后续 step 仍会增长，静态查表必然失效。`HybridLinear` 在每次前向中直接在 GPU 上计算：
 
-$$k = \mathrm{clamp}\!\left(\left\lceil\log_2\!\left(\frac{\|x\|_\infty \cdot \max(\|W\|_\infty,\, 1)}{\text{out\_limit}}\right)\right\rceil,\; 0,\; k_{\max}\right)$$
+```math
+k = \mathrm{clamp}\!\left(\left\lceil\log_2\!\left(\frac{\|x\|_\infty \cdot \max(\|W\|_\infty,\, 1)}{\text{out\_limit}}\right)\right\rceil,\; 0,\; k_{\max}\right)
+```
 
 先在原精度乘 $2^{-k}$ 再转 `fp16` 计算，随后在 `fp32` 累加结果上乘回 $2^k$，同时约束缩放后输入与输出上界，数值等价无损。
 
