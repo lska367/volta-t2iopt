@@ -499,3 +499,63 @@ def test_cache_root_defaults_to_user_home(monkeypatch):
 
     monkeypatch.delenv(CACHE_ENV, raising=False)
     assert cache_root() == Path.home() / "models"
+
+
+def test_compare_markdown_table_renders_speedups_and_vram():
+    from volta_t2iopt.analysis.report import compare_markdown_table
+
+    base = _bench_json(
+        preset="noop",
+        latency=dict(
+            n=3,
+            ms_per_fwd=dict(n=3, median=24000.0, min=23900.0, max=24100.0, rsd_pct=0.3),
+            end_to_end_ms=dict(n=3, median=220000.0),
+            vae_ms=dict(n=3, median=5200.0),
+            peak_gib=dict(n=3, max=16.5),
+            peak_reserved_gib=dict(n=3, max=19.2),
+        ),
+    )
+    opt = _bench_json(
+        preset="v100_sm70",
+        latency=dict(
+            n=3,
+            ms_per_fwd=dict(n=3, median=4500.0, min=4490.0, max=4510.0, rsd_pct=0.2),
+            end_to_end_ms=dict(n=3, median=42000.0),
+            vae_ms=dict(n=3, median=890.0),
+            peak_gib=dict(n=3, max=14.1),
+            peak_reserved_gib=dict(n=3, max=17.5),
+        ),
+    )
+    md = compare_markdown_table([base, opt], baseline="noop")
+    assert "| Preset |" in md
+    assert "`noop` (baseline)" in md
+    assert "5.33×" in md
+    assert "5.24×" in md
+    assert "14.10 / 17.50" in md
+
+
+def test_bench_compare_supports_multiple_sizes_and_markdown(monkeypatch, tmp_path, capsys):
+    def fake_run(cmd, check=False):
+        preset = cmd[cmd.index("--preset") + 1]
+        size = int(cmd[cmd.index("--size") + 1])
+        ms = 10000.0 if preset == "noop" else 2000.0
+        jf = tmp_path / f"bench_z-image-turbo_{preset}_{size}_9step.json"
+        jf.write_text(json.dumps(_bench_json(
+            preset=preset, size=size,
+            latency=dict(n=3, ms_per_fwd=dict(n=3, median=ms, min=ms, max=ms, rsd_pct=0.1),
+                         end_to_end_ms=dict(n=3, median=ms * 9),
+                         vae_ms=dict(n=3, median=500.0),
+                         peak_gib=dict(n=3, max=14.0)),
+        )))
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(bench_cli.subprocess, "run", fake_run)
+    args = _bench_args(["bench", "--compare", "noop", "v100_sm70",
+                        "--sizes", "512", "1024", "--out", str(tmp_path), "--markdown"])
+    rc = bench_cli.run(args)
+    assert rc == 0
+    assert (tmp_path / "compare_z-image-turbo_512_9step.json").exists()
+    assert (tmp_path / "compare_z-image-turbo_1024_9step.json").exists()
+    out = capsys.readouterr().out
+    assert "512px / 9 step" in out and "1024px / 9 step" in out
+    assert "| Preset |" in out

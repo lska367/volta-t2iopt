@@ -3,7 +3,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch 2.0–2.8](https://img.shields.io/badge/PyTorch-2.0--2.8%20(cu128)-ee4c2c.svg)](https://pytorch.org/)
 [![Target GPU](https://img.shields.io/badge/GPU-Volta%20%2F%20Turing%20(sm__70%2F75)-76b900.svg)](#环境要求与安装)
-[![Tests](https://img.shields.io/badge/tests-100%20passed%20(CPU--only)-brightgreen.svg)](#开发与测试)
+[![Tests](https://img.shields.io/badge/tests-102%20passed%20(CPU--only)-brightgreen.svg)](#开发与测试)
 
 > **在 pre-Ampere GPU（Volta / Turing）上，将 `bf16`-native 文生图扩散模型安全迁移至 `fp16` Tensor Core 的精度优化工具库。**
 
@@ -12,8 +12,8 @@
 本库提供「硬件能力探针 → 可组合/可回滚优化 Pass → 端到端基准测试与质量门限」的完整闭环：每个 Pass 均可一键回滚，并在日志中明确解释启用或跳过的依据。
 
 ```text
-Tesla V100-32GB (sm_70) · Z-Image-Turbo 6B DiT · 1024×1024 / 9 steps
-bf16 基线 228.4 s  ──►  volta-t2iopt 41.98 s（中位，n=3，5.4× 加速）
+Tesla V100-32GB (sm_70) · Z-Image-Turbo 6B DiT · 1024×1024 / 9 steps（warmup 1 + repeats 3，中位数）
+bf16 基线 229.17 s  ──►  volta-t2iopt 42.92 s（5.34× 端到端加速，±0.07%，显存保留 27.3 → 17.5 GiB）
 图像质量（vs fp32 真值）：SSIM 0.968 ──► 0.982（无 inf/nan）
 ```
 
@@ -78,7 +78,7 @@ pip install -e ".[dev]"
 ### 验证安装
 
 ```bash
-pytest -q   # 运行 100 个 CPU-only 单元测试（无需 GPU 与模型权重）
+pytest -q   # 运行 102 个 CPU-only 单元测试（无需 GPU 与模型权重）
 ```
 
 ---
@@ -97,8 +97,9 @@ volta-t2iopt cache all
 # 3. 端到端基准测试（默认预热 1 轮 + 测量 3 轮，输出中位数与离散度）
 volta-t2iopt bench --preset auto --size 1024 --steps 9
 
-# 4. 多档 A/B 对比（每档独立子进程，隔离显存分配器状态）
-volta-t2iopt bench --compare noop v100_sm70 --size 1024 --steps 9
+# 4. 多档 / 多分辨率 A/B 对比（每档独立子进程，支持直接输出 Markdown 表）
+volta-t2iopt bench --compare noop s2 s3 v100_sm70 --size 1024 --steps 9 --markdown
+volta-t2iopt bench --compare noop v100_sm70 --sizes 512 768 1024 --steps 9 --markdown
 
 # 5. 质量门限验收（支持 --fp32-ref 真值判定与 --baseline 诊断对比）
 volta-t2iopt validate --preset v100_sm70 --size 1024 --steps 9 \
@@ -201,16 +202,39 @@ volta_t2iopt/
 
 ## 实测数据与复现
 
-### V100-32GB 实测汇总（Z-Image-Turbo 6B DiT）
+以下所有数据均在 **Tesla V100-PCIE-32GB (`sm_70`)** 上以同一协议（`--warmup 1 --repeats 3`，每档独立子进程、中位数口径、`torch 2.8.0+cu128` / `CUDA 12.8` / `cuDNN 91002`）实测产出，全部图像无 `inf/nan`。
 
-| 场景 | 档位 | 口径 | 端到端 | 每 Forward | VAE 解码 | 峰值显存（Allocated / Reserved） | 加速比 |
-|---|---|---|---|---|---|---|---|
-| `1024² / 9 step` | `noop` (bf16) | 基线 | `228.4 s` | `~24.9 s` | `5.26 s` | — | `1.00×` |
-| `1024² / 9 step` | `v100_sm70` | `n=3` 中位（`±0.24%`） | **`41.98 s`** | **`4565 ms`** | **`0.89 s`** | `14.10 / 17.47 GiB` | **`5.4×`** |
-| `512² / 2 step` | `noop` (bf16) | `n=3` 中位 | `13.01 s` | `5873 ms` | `1.29 s` | — | `1.00×` |
-| `512² / 2 step` | `v100_sm70` | `n=3` 中位 | **`2.43 s`** | **`1105 ms`** | **`0.21 s`** | — | **`5.31×`** |
+![Tesla V100 Benchmark Summary](docs/assets/bench_v100_summary.png)
 
-> 测量环境留痕（`1024² / 9 step`, `n=3`）：SM `1357/1380 MHz`、温度 `49 °C`、功耗 `38 W`，原始记录见 `results/bench_z-image-turbo_v100_sm70_1024_9step_n3.json`。
+### 1. Z-Image-Turbo `1024×1024 / 9 steps` 逐级消融对比（含 Baseline）
+
+| Preset | 启用优化 | 端到端 (s) | 端到端加速 | 每 Forward (ms) | Forward 加速 | 离散度 (RSD) | VAE (s) | 峰值显存 Alloc/Resv (GiB) | SM 时钟 | n |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `noop` (baseline) | 无（原生 bf16） | 229.17 | 1.00× | 24879 | 1.00× | ±0.29% | 5.18 | 17.60 / 27.30 | 1230 MHz (89%) | 3 |
+| `s2` | `hybrid_linear` | 78.24 | 2.93× | 8115 | 3.07× | ±0.17% | 5.19 | 17.60 / 28.10 | 1267 MHz (92%) | 3 |
+| `s3` | `+ attn_fp16` | 47.25 | 4.85× | 4672 | 5.33× | ±0.11% | 5.19 | 17.60 / 23.10 | 1282 MHz (93%) | 3 |
+| **`v100_sm70`** | **`+ decoder_fp16`** | **42.92** | **5.34×** | **4668** | **5.33×** | **±0.07%** | **0.90** | **14.10 / 17.50** | 1252 MHz (91%) | 3 |
+
+> 相比 `noop` 基线，`v100_sm70` 在 `1024²` 下端到端提速 **5.34×**（`229.17 s → 42.92 s`），VAE 解码提速 **5.76×**（`5.18 s → 0.90 s`），同时峰值显存占用降低 **3.50 GiB**（Allocated `17.60 → 14.10 GiB`）、Allocator 保留量降低 **9.80 GiB**（Reserved `27.30 → 17.50 GiB`）。
+
+### 2. Z-Image-Turbo 多分辨率对比（`9 steps`，`noop` vs `v100_sm70`）
+
+| 分辨率 | Preset | 端到端 (s) | 端到端加速 | 每 Forward (ms) | Forward 加速 | 离散度 (RSD) | VAE (s) | 峰值显存 Alloc/Resv (GiB) | SM 时钟 | n |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `512×512` | `noop` (baseline) | 54.92 | 1.00× | 5959 | 1.00× | ±0.10% | 1.29 | 13.20 / 14.50 | 1230 MHz (89%) | 3 |
+| `512×512` | **`v100_sm70`** | **10.34** | **5.31×** | **1124** | **5.30×** | **±0.07%** | **0.22** | **12.30 / 13.80** | 1230 MHz (89%) | 3 |
+| `768×768` | `noop` (baseline) | 120.05 | 1.00× | 13019 | 1.00× | ±0.01% | 2.87 | 15.10 / 18.70 | 1230 MHz (89%) | 3 |
+| `768×768` | **`v100_sm70`** | **22.66** | **5.30×** | **2463** | **5.29×** | **±0.04%** | **0.48** | **13.10 / 15.30** | 1237 MHz (90%) | 3 |
+| `1024×1024` | `noop` (baseline) | 229.17 | 1.00× | 24879 | 1.00× | ±0.29% | 5.18 | 17.60 / 27.30 | 1230 MHz (89%) | 3 |
+| `1024×1024` | **`v100_sm70`** | **42.92** | **5.34×** | **4668** | **5.33×** | **±0.07%** | **0.90** | **14.10 / 17.50** | 1252 MHz (91%) | 3 |
+
+### 3. 对照模型：SDXL-Turbo（`fp16`-native，`1024×1024 / 4 steps`）
+
+| 模型 | Preset | 启用 Pass | 端到端 (s) | 条件准备 TE (s) | 每 Forward (ms) | 离散度 (RSD) | VAE (s) | 峰值显存 Alloc/Resv (GiB) | SM 时钟 | n |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `sdxl-turbo` | `auto` | 全部自动关闭 | 6.23 | 1.79 | 553 | ±0.02% | 2.22 | 9.90 / 12.60 | 1297 MHz (94%) | 3 |
+
+> 说明：`sdxl-turbo` 原生精度为 `fp16`，`preset="auto"` 自动关闭全部 3 个 Pass，验证框架不会对已最优模型引入额外开销。原始记录见 `results/compare_z-image-turbo_{512,768,1024}_9step_full.json` 与 `results/bench_sdxl-turbo_auto_1024_4step_full.json`。
 
 ### 关键评估口径
 
@@ -262,7 +286,7 @@ volta-t2iopt matrix --presets noop s2 s3 v100_sm70 --sizes 512 768 1024 --steps 
 ## 开发与测试
 
 ```bash
-# 运行全量 CPU-only 单元测试（100 个用例）
+# 运行全量 CPU-only 单元测试（102 个用例）
 pytest -v
 
 # 运行单项微基准（需要 CUDA GPU）

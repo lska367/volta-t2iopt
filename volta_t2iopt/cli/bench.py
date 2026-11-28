@@ -19,7 +19,7 @@ import sys
 import time
 from pathlib import Path
 
-from ..analysis.report import compare_table, latency_value
+from ..analysis.report import compare_markdown_table, compare_table, latency_value
 from ..config import preset_label
 from ..models import get_adapter
 from ..paths import results_root
@@ -38,6 +38,8 @@ def add_parser(sub, name: str = "bench") -> None:
                    help="兼容旧参数：等价于 --repeats（--warmup 仍按默认值）")
     p.add_argument("--compare", nargs="+", default=None, metavar="PRESET",
                    help="多档 A/B：每档一个子进程（显存状态互不污染），默认第一档为基准")
+    p.add_argument("--sizes", type=int, nargs="+", default=None,
+                   help="配合 --compare：一次跑多个分辨率（如 --sizes 512 768 1024）")
     p.add_argument("--baseline", default=None, help="--compare 的基准档（默认第一个）")
     p.add_argument("--assert-max-ms-per-fwd", type=float, default=None,
                    help="每 forward 中位数上限；超出返回非 0（CI 回归门限）")
@@ -45,6 +47,7 @@ def add_parser(sub, name: str = "bench") -> None:
                    help="配合 --compare：基准/候选 的每 forward 加速下限")
     p.add_argument("--latents", action="store_true", help="抓最后一步 latent（用于对拍）")
     p.add_argument("--no-save", action="store_true")
+    p.add_argument("--markdown", action="store_true", help="配合 --compare 输出 Markdown 对比表")
     p.add_argument("--json", action="store_true", help="只打印机器可读的 JSON")
     p.add_argument("--gpu-samples", type=int, default=0,
                    help="每轮后采样 GPU 状态（默认只在测量轮首尾各采一次）")
@@ -178,20 +181,13 @@ def bench_lines(payload: dict, *, warmup: int, repeats: int, load_s: float) -> l
     return lines
 
 
-def _run_compare(args) -> int:
-    if args.no_save:
-        print("--compare 需要落盘（去掉 --no-save）")
-        return 2
-    out = args.out or str(results_root())
-    adapter = get_adapter(args.model)
-    size = int(args.size or adapter.default_size)
-    steps = int(args.steps or adapter.default_steps)
-    warmup = max(int(args.warmup), 0)
-    repeats = max(int(args.runs if args.runs is not None else args.repeats), 1)
-
+def _run_compare_one_size(args, *, adapter, size: int, steps: int, warmup: int,
+                          repeats: int, out: str) -> tuple[int, list[dict], list[dict]]:
     rows: list[dict] = []
     child_rc = 0
     for preset in args.compare:
+        jf = Path(out) / (_stem(adapter.name, preset, size, steps, args.tag) + ".json")
+        prev_mtime = jf.stat().st_mtime_ns if jf.exists() else None
         cmd = [sys.executable, "-m", "volta_t2iopt.cli", "bench",
                "--model", str(args.model), "--preset", preset,
                "--size", str(size), "--steps", str(steps), "--seed", str(args.seed),
@@ -212,13 +208,15 @@ def _run_compare(args) -> int:
         if rc != 0:
             child_rc = max(child_rc, rc)
             print(f"[warn] preset {preset} 退出码 {rc}（质量/断言不通过）；仍尝试汇总已落盘结果")
-        jf = Path(out) / (_stem(adapter.name, preset, size, steps, args.tag) + ".json")
-        if not jf.exists():
-            print(f"[error] 缺少 {jf}，无法汇总")
-            return 2
+        if not jf.exists() or (prev_mtime is not None and rc != 0 and jf.stat().st_mtime_ns == prev_mtime):
+            print(f"[error] 缺少本轮产出的 {jf}，无法汇总")
+            return 2, rows, []
         rows.append(json.loads(jf.read_text()))
 
-    print("\n" + compare_table(rows, baseline=args.baseline))
+    print(f"\n== {adapter.name} | {size}px / {steps} step ==")
+    print(compare_table(rows, baseline=args.baseline))
+    if args.markdown:
+        print("\n" + compare_markdown_table(rows, baseline=args.baseline))
 
     checks: list[dict] = []
     base = next((r for r in rows if str(r.get("preset")) == args.baseline), rows[0]) \
@@ -249,9 +247,43 @@ def _run_compare(args) -> int:
     if checks:
         print("\nGATE " + ("PASS" if ok else "FAIL") + "  " +
               " ".join(f"{c['name']}={'ok' if c['ok'] else 'FAIL'}" for c in checks))
+
+    # 落盘本次 A/B 汇总摘要（kind="compare"，不混入 bench 逐行表）
+    summary_path = Path(out) / (
+        f"compare_{adapter.name}_{size}_{steps}step{('_' + args.tag) if args.tag else ''}.json"
+    )
+    summary_payload = dict(kind="compare", model=adapter.name, size=size, steps=steps,
+                           baseline=base.get("preset"), presets=list(args.compare),
+                           warmup=warmup, repeats=repeats, rows=rows, checks=checks,
+                           markdown=compare_markdown_table(rows, baseline=args.baseline))
+    summary_path.write_text(json.dumps(summary_payload, indent=2, ensure_ascii=False))
+    return (0 if ok else 1), rows, checks
+
+
+def _run_compare(args) -> int:
+    if args.no_save:
+        print("--compare 需要落盘（去掉 --no-save）")
+        return 2
+    out = args.out or str(results_root())
+    adapter = get_adapter(args.model)
+    sizes = list(args.sizes) if args.sizes else [int(args.size or adapter.default_size)]
+    steps = int(args.steps or adapter.default_steps)
+    warmup = max(int(args.warmup), 0)
+    repeats = max(int(args.runs if args.runs is not None else args.repeats), 1)
+
+    all_rows: list[dict] = []
+    all_checks: list[dict] = []
+    overall_rc = 0
+    for size in sizes:
+        rc, rows, checks = _run_compare_one_size(
+            args, adapter=adapter, size=size, steps=steps, warmup=warmup,
+            repeats=repeats, out=out)
+        overall_rc = max(overall_rc, rc)
+        all_rows.extend(rows)
+        all_checks.extend(checks)
     if args.json:
-        print(json.dumps(dict(rows=rows, checks=checks), ensure_ascii=False, indent=2))
-    return 0 if ok else 1
+        print(json.dumps(dict(rows=all_rows, checks=all_checks), ensure_ascii=False, indent=2))
+    return overall_rc
 
 
 def run(args) -> int:

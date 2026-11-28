@@ -185,6 +185,57 @@ def compare_table(rows: list[dict], baseline: str | None = None) -> str:
     return "\n".join(lines)
 
 
+def compare_markdown_table(rows: list[dict], baseline: str | None = None) -> str:
+    """将 A/B 对比结果渲染为可直接贴进 README 的 Markdown 表格。"""
+    rows = [r for r in rows if latency_value(r, "ms_per_fwd") is not None]
+    if not rows:
+        return "(空)"
+    picked: dict[str, dict] = {}
+    for r in rows:
+        key = str(r.get("preset") or r.get("mode") or "?")
+        if key not in picked or measurement_count(r) > measurement_count(picked[key]):
+            picked[key] = r
+    rows = list(picked.values())
+    base = next((r for r in rows if str(r.get("preset")) == baseline), None) if baseline else None
+    base = base or rows[0]
+    base_ms = latency_value(base, "ms_per_fwd") or 0.0
+    base_total = latency_value(base, "end_to_end_ms") or latency_value(base, "total_ms") or 0.0
+
+    md_rows: list[dict] = []
+    for r in rows:
+        med = latency_value(r, "ms_per_fwd") or 0.0
+        total = latency_value(r, "end_to_end_ms") or latency_value(r, "total_ms") or 0.0
+        vae = latency_value(r, "vae_ms") or 0.0
+        alloc = latency_value(r, "peak_gib", "max") or latency_value(r, "peak_gib") or 0.0
+        resv = latency_value(r, "peak_reserved_gib", "max") or latency_value(r, "peak_reserved_gib") or 0.0
+        rsd, _lo, _hi = _spread(r)
+        clock, pct, _thr = _clock(r)
+        preset = str(r.get("preset") or r.get("mode") or "?")
+        if r is base:
+            preset = f"`{preset}` (baseline)"
+        else:
+            preset = f"`{preset}`"
+        fwd_gain = f"{base_ms / med:.2f}×" if (base_ms > 0 and med > 0) else "n/a"
+        e2e_gain = f"{base_total / total:.2f}×" if (base_total > 0 and total > 0) else "n/a"
+        vram = f"{alloc:.2f} / {resv:.2f}" if resv > 0 else f"{alloc:.2f}"
+        clk = f"{clock:.0f} MHz ({pct:.0f}%)" if (clock is not None and pct is not None) else "-"
+        md_rows.append({
+            "Preset": preset,
+            "端到端 (s)": f"{total / 1000:.2f}",
+            "端到端加速": e2e_gain,
+            "每 Forward (ms)": f"{med:.0f}",
+            "Forward 加速": fwd_gain,
+            "RSD": "-" if rsd is None else f"±{rsd:.2f}%",
+            "VAE (s)": f"{vae / 1000:.2f}",
+            "峰值显存 Alloc/Resv (GiB)": vram,
+            "SM 时钟": clk,
+            "n": str(measurement_count(r)),
+        })
+    cols = ["Preset", "端到端 (s)", "端到端加速", "每 Forward (ms)", "Forward 加速",
+            "RSD", "VAE (s)", "峰值显存 Alloc/Resv (GiB)", "SM 时钟", "n"]
+    return render_markdown_table(md_rows, cols)
+
+
 def suite_table(rows: list[dict]) -> str:
     """profile / matrix 结果的对照表：档位 × 分辨率 × 时间 × 分类占比。"""
     rows = [r for r in rows if "size" in r and ("fwd_clean_ms" in r or "fwd_profiled_ms" in r)]
@@ -205,4 +256,5 @@ def suite_table(rows: list[dict]) -> str:
 
 
 __all__ = ["render_markdown_table", "load_jsons", "filter_kind", "latency_value",
-           "measurement_count", "bench_table", "compare_table", "suite_table"]
+           "measurement_count", "bench_table", "compare_table", "compare_markdown_table",
+           "suite_table"]

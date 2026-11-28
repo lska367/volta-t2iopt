@@ -8,9 +8,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..analysis.report import (bench_table, compare_table, filter_kind, latency_value,
-                               load_jsons, measurement_count, render_markdown_table,
-                               suite_table)
+from ..analysis.report import (bench_table, compare_markdown_table, compare_table,
+                               filter_kind, latency_value, load_jsons, measurement_count,
+                               render_markdown_table, suite_table)
 from ..analysis.trace import analyze_trace, format_kernel_stats
 from ..paths import results_root
 
@@ -51,6 +51,8 @@ def run(args) -> int:
                     continue
                 print(f"\n== A/B  {size}px / {steps} step ==")
                 print(compare_table(group, baseline=args.baseline_preset))
+                if args.markdown:
+                    print("\n" + compare_markdown_table(group, baseline=args.baseline_preset))
         if args.markdown:
             md = [dict(preset=r.get("preset") or r.get("mode") or "?",
                        size=r.get("size"), n=measurement_count(r),
