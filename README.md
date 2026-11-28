@@ -1,153 +1,272 @@
-# volta_t2iopt
+# volta-t2iopt
 
-**在 pre-Ampere GPU（Volta / Turing）上，把 bf16-native 的文生图扩散模型安全迁到 fp16 张量核。**
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![PyTorch 2.0–2.8](https://img.shields.io/badge/PyTorch-2.0--2.8%20(cu128)-ee4c2c.svg)](https://pytorch.org/)
+[![Target GPU](https://img.shields.io/badge/GPU-Volta%20%2F%20Turing%20(sm__70%2F75)-76b900.svg)](#环境要求与安装)
+[![Tests](https://img.shields.io/badge/tests-100%20passed%20(CPU--only)-brightgreen.svg)](#开发与测试)
 
-不是又一个采样器封装：这个库只解决一件事 —— **模型的原生精度和这张卡的张量核不匹配**。
-它先探硬件，再按能力选 pass，最后用质量门限验收；每一步都能回滚、都会说明自己为什么被启用或跳过。
+> **在 pre-Ampere GPU（Volta / Turing）上，将 `bf16`-native 文生图扩散模型安全迁移至 `fp16` Tensor Core 的精度优化工具库。**
 
+`volta-t2iopt` 并非通用推理框架封装，它专注解决一个明确的硬件—模型失配问题：**现代 `bf16`-native DiT 模型运行在仅具备 `fp16` Tensor Core 的显卡上时，会回退到 `fp32` SIMT 执行，损失近 9× 算力。**
+
+本库提供「硬件能力探针 → 可组合/可回滚优化 Pass → 端到端基准测试与质量门限」的完整闭环：每个 Pass 均可一键回滚，并在日志中明确解释启用或跳过的依据。
+
+```text
+Tesla V100-32GB (sm_70) · Z-Image-Turbo 6B DiT · 1024×1024 / 9 steps
+bf16 基线 228.4 s  ──►  volta-t2iopt 41.98 s（中位，n=3，5.4× 加速）
+图像质量（vs fp32 真值）：SSIM 0.968 ──► 0.982（无 inf/nan）
 ```
-Tesla V100 (sm_70) 上，Z-Image-Turbo 6B DiT，1024² / 9 步：
-bf16 基线 228.4 s  →  41.7 s   （5.40×，SSIM 对 fp32 真值 0.968 → 0.982）
-```
 
-## 为什么需要它
+---
 
-V100 慢不是因为模型大，而是因为 **Volta 只有 fp16 张量核，没有 bf16 张量核**（bf16 从 Ampere/sm_80 才有）：
+## 目录
 
-| | 实测（V100，DiT 真实形状） |
-|---|---|
-| fp16 GEMM（fp32 累加） | **20–21 TFLOPS**（张量核） |
-| bf16 GEMM | **2.4 TFLOPS**（torch 回退到 fp32 SIMT） |
+- [背景与核心特性](#背景与核心特性)
+- [环境要求与安装](#环境要求与安装)
+- [快速开始](#快速开始)
+- [配置、预设与环境变量](#配置预设与环境变量)
+- [优化原理与架构](#优化原理与架构)
+- [实测数据与复现](#实测数据与复现)
+- [文档索引](#文档索引)
+- [已知边界与路线图](#已知边界与路线图)
+- [开发与测试](#开发与测试)
 
-于是 bf16-native 的现代 DiT 在这张卡上凭空损失 9 倍算力。而"直接转 fp16"会炸：注意力的输出投影
-（量级 ~400 × 3840 维累加）超过 65504 → inf → nan。**这是范围不够，不是精度瑕疵，调不了**。
-本库的做法是逐层、逐次调用地在线定一个 2 的幂缩放因子，让 fp16 永远不越界，且数值无损。
+---
 
-## 安装
+## 背景与核心特性
+
+### 为什么需要 `volta-t2iopt`
+
+Volta（`sm_70`）与 Turing（`sm_75`）架构仅支持 `fp16` Tensor Core，`bf16` Tensor Core 自 Ampere（`sm_80`）起才引入。在 V100 上以 DiT 真实形状实测：
+
+| 算子路径 | V100 (`sm_70`) 实测吞吐 | 实际执行路径 |
+|---|---|---|
+| `fp16` GEMM（`fp32` 累加） | **20–21 TFLOPS** | FP16 Tensor Core |
+| `bf16` GEMM | **2.4 TFLOPS** | 回退至 FP32 SIMT |
+
+直接对 `bf16`-native 模型执行 `.half()` 会触发数值溢出（例如注意力输出投影累加幅值超过 `fp16` 上限 `65504` → `inf` → `nan`）。这是动态范围不足导致的硬失败，无法通过微调超参规避。`volta-t2iopt` 通过**逐层、逐次调用的在线自适应 2 的幂预缩放**，在不损失精度的前提下彻底消除溢出风险。
+
+### 核心特性
+
+- **硬件感知自动决策**：`preset="auto"` 通过能力探针自动推导策略——Volta/Turing 上启用优化，Ampere+ 或原生 `fp16` 模型上自动全关，避免负优化。
+- **三个独立、幂等、可回滚的 Pass**：覆盖 Linear GEMM（`hybrid_linear`）、Attention（`attn_fp16`）与 VAE Decoder（`decoder_fp16`），支持 `with` 上下文管理器或手动 `apply()` / `revert()`。
+- **在线自适应无损预缩放**：全程在 GPU 侧通过一次 `amax` 归约完成，不回传 Host、不引入同步开销，适配不同分辨率、步数与 Prompt 的激活分布变化。
+- **严谨的基准与质量门限**：内置预热/多轮中位数统计、SM 时钟/功耗/温度/降频位留痕、独立子进程 A/B 对比，以及基于 `fp32` 真值的 SSIM 验收门限。
+- **低侵入模型适配**：新增扩散模型仅需实现 5 个方法的 `ModelAdapter`，无需改动任何 Pass。
+
+---
+
+## 环境要求与安装
+
+- **Python**：`>= 3.11`
+- **核心依赖**：`torch>=2.0`、`diffusers>=0.30`、`transformers>=4.44`、`numpy>=1.26`、`pillow>=10.0`
+
+> [!IMPORTANT]
+> **Volta（`sm_70`）用户请安装 `torch 2.8.0+cu128`（或更早含 `sm_70` cubin 的构建）**：CUDA 13 / PyTorch 2.9+ 官方 wheel 已移除 Volta 支持，安装后 `sm_70` 仅剩 PTX JIT 回退。
+
+### 安装方式
 
 ```bash
+# 1. 创建虚拟环境并安装（推荐 uv，也可直接使用 pip）
 uv venv --python 3.11 .venv && source .venv/bin/activate
-uv pip install -e .            # 或 pip install -e .
-pytest -q                      # 100 个 CPU-only 用例（含能力决策、pass 幂等/回滚、计时口径、门限）
+uv pip install -e ".[dev]"
+
+# 或使用 pip
+pip install -e ".[dev]"
 ```
 
-> torch 要 2.8.0+cu128：**CUDA 13 / torch 2.9+ 的 wheel 已移除 Volta**，装上去 sm_70 只剩 PTX JIT。
-
-## 五分钟
+### 验证安装
 
 ```bash
-volta-t2iopt probe --measure          # 这张卡缺什么？→ 推导出该开哪些 pass
-volta-t2iopt cache all                # 一次性：bf16 权重 + 文本条件缓存（跳过 7.5 GB 的 TE）
-volta-t2iopt bench --size 1024 --steps 9              # 优化档：预热 1 + 测量 3，报中位数
-volta-t2iopt bench --compare noop v100_sm70 --size 1024 --steps 9   # A/B（每档独立子进程）
-volta-t2iopt validate --size 1024 --steps 9 --baseline results/val_..._noop_1024_9step
-volta-t2iopt profile --size 1024      # kernel 归因 + 逐层激活量级 + 干净墙钟
-volta-t2iopt report                   # 汇总已落盘的结果
+pytest -q   # 运行 100 个 CPU-only 单元测试（无需 GPU 与模型权重）
 ```
 
-代码里用：
+---
+
+## 快速开始
+
+### 命令行（CLI）
+
+```bash
+# 1. 探测当前 GPU 张量核能力并输出推荐配置（--measure 附带实测 GEMM/SDPA）
+volta-t2iopt probe --measure
+
+# 2. 一次性构建离线缓存（bf16 权重 + 固定 Prompt 文本条件，跳过 7.5 GB Text Encoder 加载）
+volta-t2iopt cache all
+
+# 3. 端到端基准测试（默认预热 1 轮 + 测量 3 轮，输出中位数与离散度）
+volta-t2iopt bench --preset auto --size 1024 --steps 9
+
+# 4. 多档 A/B 对比（每档独立子进程，隔离显存分配器状态）
+volta-t2iopt bench --compare noop v100_sm70 --size 1024 --steps 9
+
+# 5. 质量门限验收（支持 --fp32-ref 真值判定与 --baseline 诊断对比）
+volta-t2iopt validate --preset v100_sm70 --size 1024 --steps 9 \
+  --baseline results/val_z-image-turbo_noop_1024_9step_base
+
+# 6. 单次 Forward Kernel 归因与逐层激活统计
+volta-t2iopt profile --preset v100_sm70 --size 1024
+
+# 7. 汇总已落盘的实验结果
+volta-t2iopt report --compare
+```
+
+### Python API
 
 ```python
 import volta_t2iopt as vt
 
-print(vt.probe(measure=True).summary())            # 能力探针：缺什么、实测多少
+# 查看硬件能力与微基准实测
+print(vt.probe(measure=True).summary())
 
-pipe, sess = vt.load_optimized("z-image-turbo", preset="auto")   # 加载 + 探针 + 打补丁
-print(sess.summary())                            # 每个 pass 的决策与理由
+# 方式一：加载并应用优化（一步到位）
+pipe, sess = vt.load_optimized("z-image-turbo", preset="auto")
+print(sess.summary())  # 打印每个 pass 的启用/跳过状态与原因
+
 res = vt.generate(pipe, sess.adapter, prompt="portrait", size=1024, steps=9)
 print(res.timing.summary_line())
-sess.revert()                                    # 一键回到基线
+
+sess.revert()          # 一键回滚至原始状态
+
+# 方式二：对已有 diffusers pipeline 使用上下文管理器
+with vt.optimize(pipe, preset="auto") as sess:
+    ...
 ```
 
-`preset="auto"` 会按探针推导：sm_70 + bf16-native → 三个 pass 全开；A100 + bf16-native → 全关
-（再迁移是净损失）。所有决策都写进 `sess.summary()`，不是静默加速比。
+---
 
-## 它做了什么（三个 pass）
+## 配置、预设与环境变量
 
-| pass | 解决什么 | 实测 | 什么时候自动关 |
-|---|---|---|---|
-| `hybrid_linear` | bf16 GEMM 没张量核 → 换 fp16 权重 + **在线自适应 2 的幂预缩放** + fp32 累加 | 每 forward 24.9 s → 7.9 s | 卡有 bf16 张量核 / 模型本来就是 fp16 |
-| `attn_fp16` | sm_70 的 mem-efficient 后端只有 **f16** 版 cutlass fmha，bf16 会掉 math 后端（还转 fp32 走 SIMT） | (1,30,4160,128)：137.5 → **30.1 ms** | 同上 |
-| `decoder_fp16` | VAE 解码是纯带宽活，cudnn 有原生 fp16 kernel | 1024² 解码 5.26 → **1.02 s**（SSIM 0.99966） | decoder 目标精度与模型一致 |
+### 内置预设（`volta_t2iopt/presets/`）
 
-注意第一个 pass 的**关键设计**：k 不能在加载时定死。同一个 `noise_refiner.1.feed_forward.w2`，
-输入 |max| 在 1024² 下是 5824、在 512² 下是 **25472**，而且同一 run 里后续 step 还会涨。
-所以 k 由 `|x|max · max(rowsum(W), 1)` 在 GPU 上现算（一次 `amax` 归约，不回 host、不产生同步）——
-同时约束缩放后输入与输出上界，换取永不溢出。
+| Preset | 启用 Pass | 用途 |
+|---|---|---|
+| `auto` | 由 `capability` 探针动态推导 | 默认推荐；按硬件与模型原生精度自动决定 |
+| `v100_sm70` | `hybrid_linear` + `attn_fp16` + `decoder_fp16` | V100 (`sm_70`) 实测最优档 |
+| `s3` | `hybrid_linear` + `attn_fp16` | 消融档：保留 VAE 为 `bf16` |
+| `s2` | `hybrid_linear` | 消融档：仅迁移 GEMM |
+| `noop` | 无 | 纯基线，用于 A/B 对照 |
 
-## 组织方式
+亦支持直接传入自定义 `.toml` 文件路径（如 `--preset ./my_preset.toml`）。
 
-```
+### 环境变量
+
+| 变量名 | 说明 | 默认值 |
+|---|---|---|
+| `VOLTA_T2IOPT_PRESET` | 默认 preset 名称或 `.toml` 路径 | `auto` |
+| `VOLTA_T2IOPT_ENABLE` | 逗号分隔强制开启的 Pass（用于 A/B 调试） | — |
+| `VOLTA_T2IOPT_DISABLE` | 逗号分隔强制关闭的 Pass（用于 A/B 调试） | — |
+| `VOLTA_T2IOPT_CACHE` | 模型权重与文本条件缓存根目录 | `~/models` |
+| `VOLTA_T2IOPT_OUT` | 实验产物输出目录（图 / JSON / Trace） | `./results` |
+
+---
+
+## 优化原理与架构
+
+### 三个优化 Pass
+
+| 顺序 | Pass | 解决的问题 | 实测收益（V100） | 自动跳过条件 |
+|---|---|---|---|---|
+| 1 | `hybrid_linear` | `bf16` GEMM 无张量核 → 替换为 `fp16` 权重 + **在线自适应 2 的幂预缩放** + `fp32` 累加 | `24.9 s → 7.9 s / fwd` | 卡支持 `bf16` 张量核，或模型原生非 `bf16` |
+| 2 | `attn_fp16` | `sm_70` mem-efficient 后端仅有 `f16` 版 CUTLASS FMHA，`bf16` 会回退至 math 后端 | `(1,30,4160,128)`: `137.5 → 30.1 ms` | 同上 |
+| 3 | `decoder_fp16` | VAE 解码属带宽密集型，cuDNN 具备原生 `fp16` kernel | `1024²` 解码：`5.26 → 1.02 s`（SSIM `0.99966`） | Decoder 目标精度与模型一致，或无 `fp16` 张量核 |
+
+**为什么必须在线计算预缩放因子 $k$**：同一层 `noise_refiner.1.feed_forward.w2` 的输入激活幅值在 `1024²` 下为 `5824`，在 `512²` 下飙升至 `25472`，且同一次采样中后续 step 仍会增长，静态查表必然失效。`HybridLinear` 在每次前向中直接在 GPU 上计算：
+
+$$k = \mathrm{clamp}\!\left(\left\lceil\log_2\!\left(\frac{\|x\|_\infty \cdot \max(\|W\|_\infty,\, 1)}{\text{out\_limit}}\right)\right\rceil,\; 0,\; k_{\max}\right)$$
+
+先在原精度乘 $2^{-k}$ 再转 `fp16` 计算，随后在 `fp32` 累加结果上乘回 $2^k$，同时约束缩放后输入与输出上界，数值等价无损。
+
+### 代码结构
+
+```text
 volta_t2iopt/
-├── capability.py     # 硬件探针：sm / 有无 bf16 张量核 / 实测 TFLOPS → 唯一读硬件的地方
-├── config.py         # OptimizerConfig + preset 解析 + env 覆盖 + auto 推导（带理由）
-├── presets/          # v100_sm70（=final）| s3 | s2 | noop（A/B 用）
-├── passes/           # base（契约）+ hybrid_linear | attn_fp16 | decoder_fp16
-├── models/           # zimage | sdxl | generic —— 新模型只加一个文件，pass 层不动
-├── runtime/          # loader / cache / timing（CUDA event 口径）/ env（GPU 状态留痕）/ generate
-├── analysis/         # kernel 分类、逐层激活统计、profiler、报表
-├── validate/         # metrics（SSIM/relL2）+ gate（PASS/FAIL）
-├── benchmarks/       # 分项证据：gemm / prescale / attention / vae / gemm-error
-└── cli/              # probe bench validate profile matrix report cache microbench
+├── capability.py     # 硬件能力探针（唯一读取硬件属性的层）
+├── config.py         # OptimizerConfig、preset 解析、环境变量覆盖与 auto 推导
+├── presets/          # v100_sm70 | s3 | s2 | noop (.toml)
+├── passes/           # Pass 协议 + hybrid_linear | attn_fp16 | decoder_fp16
+├── models/           # ModelAdapter 协议 + zimage | sdxl | generic
+├── runtime/          # loader / cache / timing (CUDA event) / env (GPU 状态留痕) / generate
+├── analysis/         # Chrome trace 归因、逐层激活统计、profiler、报表汇总
+├── validate/         # SSIM / PSNR / relL2 指标与 PASS/FAIL 门限
+├── benchmarks/       # 分项微基准：gemm / prescale / attention / vae / gemm-error
+└── cli/              # probe / bench / validate / profile / matrix / report / cache / microbench
 ```
 
-四层单向依赖：`capability → config → passes → runtime`。
-pass 之间不互相调用，只认 `Context`；`session` 是唯一知道顺序、失败降级、回滚的地方。
+四层单向依赖：`capability → config → passes → runtime`。Pass 之间不互相调用，均由 `OptimizationSession` 统一编排、降级与回滚。
 
-## 质量与口径
+---
 
-- **质量结论一律对 fp32 真值**：最终版 SSIM **0.982**，bf16 基线 0.968（fp16 尾数 10 位 > bf16 的 8 位）。
-  对 *bf16 基线* 比 9 步图是 0.978 —— 那不是回归，只是两条数值路径本来就会分叉。
-- **latent relL2 只作诊断**：1 次 forward 的 bf16 vs fp16 relL2 ≈ 2.7e-2，9 步 ≈ 8e-2。
-  扩散采样会放大每步的微小差异，它不是"实现错没错"的判据（那个判据在单层 GEMM，量级 1e-4）。
-- **VAE 必须直接包住 `vae.decode` 计时**：早期用"总数 − 每步间隔"估算，把 VAE 记成 30.5 s
-  （真实 5.26 s），因为 callback 只覆盖 forward *之间*，最后一次 forward 漏进了 VAE 桶。
-- **profiler 会伪造空转**：同一档位要同时记"挂 profiler"和"干净"两个 forward 时间。
-  S3 档曾显示 16.5% 空转，去掉 profiler 后 kernel 4.56 s ≈ 整 forward 4.58 s —— CUDA Graph 因此被否决。
-- **延迟要预热、要重复、要留痕**：默认 `--warmup 1 --repeats 3`，报中位数 + 离散度；
-  同时落盘 SM 时钟/功耗/温度/降频位与 torch/cudnn 开关（`gpu_*`、`env` 字段）。
-  单次测量、空闲时钟（V100 135 MHz）、降频状态下的数字都不进结论。详见
-  [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md)。
+## 实测数据与复现
 
-## 复现质量与性能
+### V100-32GB 实测汇总（Z-Image-Turbo 6B DiT）
+
+| 场景 | 档位 | 口径 | 端到端 | 每 Forward | VAE 解码 | 峰值显存（Allocated / Reserved） | 加速比 |
+|---|---|---|---|---|---|---|---|
+| `1024² / 9 step` | `noop` (bf16) | 基线 | `228.4 s` | `~24.9 s` | `5.26 s` | — | `1.00×` |
+| `1024² / 9 step` | `v100_sm70` | `n=3` 中位（`±0.24%`） | **`41.98 s`** | **`4565 ms`** | **`0.89 s`** | `14.10 / 17.47 GiB` | **`5.4×`** |
+| `512² / 2 step` | `noop` (bf16) | `n=3` 中位 | `13.01 s` | `5873 ms` | `1.29 s` | — | `1.00×` |
+| `512² / 2 step` | `v100_sm70` | `n=3` 中位 | **`2.43 s`** | **`1105 ms`** | **`0.21 s`** | — | **`5.31×`** |
+
+> 测量环境留痕（`1024² / 9 step`, `n=3`）：SM `1357/1380 MHz`、温度 `49 °C`、功耗 `38 W`，原始记录见 `results/bench_z-image-turbo_v100_sm70_1024_9step_n3.json`。
+
+### 关键评估口径
+
+- **质量以 `fp32` 真值为准**：最终优化版对 `fp32` 真值 SSIM 为 **0.982**，高于 `bf16` 基线的 0.968（`fp16` 10 位尾数高于 `bf16` 8 位尾数）。直接对比 `bf16` 基线 9 步图 SSIM 约 0.978，属于两条数值路径的分叉而非画质回归。
+- **Latent `relL2` 仅作诊断**：扩散采样会放大每步微小差异（1 forward 约 `2.7e-2`，9 步约 `8e-2`），实现正确性应通过单层 GEMM 误差（`volta-t2iopt microbench gemm-error`，量级 `1e-4`）验证。
+- **VAE 与 Profiler 隔离计时**：直接包住 `vae.decode` 统计解码耗时；Profile 时同时记录带 profiler 与干净 forward 耗时，避免将 profiler 伪造的空转误判为真实瓶颈。
+- **预热 + 重复 + 硬件留痕**：默认 `--warmup 1 --repeats 3` 报中位数与相对标准差（RSD），同时记录 GPU 时钟/温度/功耗/降频位与软件栈开关，详见 [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md)。
+
+### 复现命令
 
 ```bash
-# 优化档 + 基线（两条命令，各自一个进程，避免显存状态互相污染）
+# 基线与优化档对拍（分进程运行，避免显存状态互相污染）
 volta-t2iopt validate --preset noop      --size 1024 --steps 9 --tag base
 volta-t2iopt validate --preset v100_sm70 --size 1024 --steps 9 --tag opt \
   --baseline results/val_z-image-turbo_noop_1024_9step_base
 
-# fp32 真值（Z-Image 原始 F32 存储；1024² 放不进 32 GB，用 512²/2 步）
+# 生成 fp32 真值参考（512² / 2 步，适配 32 GB 显存）
 volta-t2iopt validate --preset noop --path /path/to/z-image-turbo \
   --size 512 --steps 2 --tag f32ref
 
-# 4 档 × 3 分辨率的 profile 矩阵（每格一个子进程）
+# 4 档 × 3 分辨率 Profile 矩阵（每格独立子进程）
 volta-t2iopt matrix --presets noop s2 s3 v100_sm70 --sizes 512 768 1024 --steps 2
 ```
 
-本次重构后用本库重跑（V100-32GB，2026-11-13）——单次口径：
-`1024²/9 步 41.72 s | 4537 ms/forward | VAE 0.89 s | 峰值 14.13 GiB` —— 与脚本时代的 42.3 s / 4587 ms / 14.1 GiB 一致。
-512²/2 步 A/B：`6002 ms/fwd + VAE 1.29 s`（noop）→ `1099 ms/fwd + VAE 0.21 s`（v100_sm70）。
+---
 
-补上预热 + 3 轮重复（`bench` 默认口径，2026-11-14）：
-`1024²/9 步 41.98 s 中位（±0.24%，min 41.90 / max 42.14）| 4565 ms/fwd | VAE 0.89 s | 峰值 14.10 GiB（reserved 17.47）`；
-测量时 SM 1357/1380 MHz、49 °C、功耗 38 W。同一口径下的 512²/2 步 A/B：
-noop `5873 ms/fwd` → v100_sm70 `1105 ms/fwd`（**5.31×**，端到端 13.01 → 2.43 s）。
-原始记录：`results/bench_z-image-turbo_v100_sm70_1024_9step_n3.json`。
+## 文档索引
 
-## 文档
+| 文档 | 内容 |
+|---|---|
+| [`docs/DESIGN.md`](docs/DESIGN.md) | 分层架构、Pass 契约、计时/验收口径，以及新增模型/Pass 指南 |
+| [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md) | 基准测试协议：预热/重复/中位数、GPU 状态留痕与边界说明 |
+| [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | V100 实测记录、选型依据与历史踩坑总结 |
+| [`docs/OPTIMIZATION_PLAN.md`](docs/OPTIMIZATION_PLAN.md) | 分阶段优化方案与逐项收益/否决账本 |
+| [`docs/PROFILE_RESULTS.md`](docs/PROFILE_RESULTS.md) | 4 档 × 3 分辨率 Kernel / 逐层激活 / 微基准完整快照 |
+| [`docs/MIGRATION.md`](docs/MIGRATION.md) | 从早期脚本重构至 `volta_t2iopt` 的命令对照与口径修复记录 |
 
-- [`docs/EVIDENCE.md`](docs/EVIDENCE.md) —— 实测记录：V100 上现代文生图模型能不能用、选型结论、踩过的坑
-- [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md) —— bench 的测量口径：预热/重复/中位数、GPU 状态留痕、已知边界
-- [`docs/OPTIMIZATION_PLAN.md`](docs/OPTIMIZATION_PLAN.md) —— 完整分阶段方案与逐项实测账（含被实测否决的选项）
-- [`docs/PROFILE_RESULTS.md`](docs/PROFILE_RESULTS.md) —— profile 快照：4 档 × 3 分辨率 × 逐 kernel / 逐层 / 微基准
-- [`docs/DESIGN.md`](docs/DESIGN.md) —— 架构、pass 契约、新增模型/pass 的步骤
-- [`docs/MIGRATION.md`](docs/MIGRATION.md) —— 从脚本集合重构到本库：命令对照、修掉的 3 处口径问题
+---
 
-## 边界（诚实清单）
+## 已知边界与路线图
 
-- **只在 V100（sm_70）上做过真机验证**；Ampere+ 的逻辑（自动全关）由单元测试覆盖，没跑过真模型。
-- 非 Volta 卡、非 diffusers pipeline、非 `nn.Linear` 结构的模型（如融合 kernel 的自定义实现）不适用。
-- 未实现：Triton 混合 GEMM（方案里的 M2，预期再省 0.6–0.8 s/forward）、元素级融合（S5）。
-- CUDA Graph 已实测否决：真实空转 ≈ 0，收益上限不存在。
-- `results/` 是本地产物目录（图 / JSON / chrome trace），**不入库**。
+- **已验证硬件范围**：真机实测目前仅覆盖 Tesla V100（`sm_70`）；Ampere+ 设备的自动跳过策略由单元测试覆盖。
+- **适用模型范围**：面向基于 `diffusers` 且主干使用标准 `nn.Linear` 的扩散模型；自定义融合 Linear Kernel 或非 `diffusers` 管线暂不适用。
+- **已否决方向**：CUDA Graph 已通过无 profiler 实测否决（真实 GPU 空转 ≈ 0%，无收益上限）。
+- **后续方向（未实现）**：Triton 融合混合精度 GEMM（预期进一步节省 `0.6–0.8 s/forward`）、元素级算子融合。
+
+---
+
+## 开发与测试
+
+```bash
+# 运行全量 CPU-only 单元测试（100 个用例）
+pytest -v
+
+# 运行单项微基准（需要 CUDA GPU）
+volta-t2iopt microbench gemm
+volta-t2iopt microbench prescale
+volta-t2iopt microbench attention
+```
+
+如需接入新扩散模型或新增优化 Pass，请参考 [`docs/DESIGN.md`](docs/DESIGN.md) 中的适配器协议与 Pass 检查清单。
