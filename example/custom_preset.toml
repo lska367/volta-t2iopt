@@ -1,0 +1,24 @@
+# 自定义 Preset 示例：仅在 V100/Turing 上启用 GEMM + Attention 优化，
+# 并收紧 out_limit 余量（如用于激活波动更大的自定义模型或高 CFG 场景）。
+[meta]
+name = "custom_conservative"
+notes = [
+  "自定义保守档：将 out_limit 从默认 50000 降至 32768，留出更大 fp16 动态范围余量",
+  "关闭 decoder_fp16，保留 VAE 为原生精度便于单独排查画质问题",
+]
+
+[model]
+dtype = "bfloat16"
+decoder_dtype = "bfloat16"
+
+[passes.hybrid_linear]
+enabled = true
+prescale = true
+out_limit = 32768.0
+k_max = 20
+
+[passes.attn_fp16]
+enabled = true
+
+[passes.decoder_fp16]
+enabled = false

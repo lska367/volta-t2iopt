@@ -1,8 +1,9 @@
-# Z-Image-Turbo 完整 profile 快照（V100-PCIE-32GB / SM70）
+# Z-Image-Turbo 完整 Profile 快照（V100-PCIE-32GB / `sm_70`）
 
-> **历史文档（2026-11-12，脚本时代）**：结论与实测数字全部保留，只是代码形态变了 ——
-> `t2i/*.py` 脚本已重构为 `volta_t2iopt` 库，命令对照见 [MIGRATION.md](MIGRATION.md)。
-> 文中路径已更新：`t2i/out/` → `results/`（本地产物，不入库）。 各档位名（bf16/s2/s3/final）与 `presets/` 的对应见「档位定义」一节。
+> ← 返回 [README](../README.md) · 相关文档：[优化方案](OPTIMIZATION_PLAN.md) · [基准协议](BENCHMARKING.md) · [迁移记录](MIGRATION.md)
+
+> [!NOTE]
+> **历史 Profile 档案（2026-11-12）**：本文保留 4 档 × 3 分辨率的完整实测快照。原 `t2i/*.py` 脚本已重构为 `volta_t2iopt` 库（命令对照见 [`MIGRATION.md`](MIGRATION.md)），产物路径已统一为 `results/`。各档位名（`bf16`/`s2`/`s3`/`final`）与现行 `presets/` 的对应关系见下表。
 
 采集时间：2026-11-12 | 环境：torch 2.8.0+cu128、diffusers 0.42.1、CUDA 12.9、30 GB 内存
 驱动：`volta-t2iopt matrix`（12 次采集，每格一个子进程）+ `volta-t2iopt microbench {gemm,attention,vae}`
@@ -41,12 +42,12 @@
 `callback_on_step_end` 的间隔只覆盖 forward *之间*，最后一次 forward 会漏到"VAE"桶里。
 旧 `sweep_bf16.json` 的 `denoise_s=196.91 / ms_per_fwd=24.613` 正好是 **8.0** 个间隔，
 也就是说那 30.5 s 的 `vae_s` = 第 9 次 forward(24.6 s) + 真实 VAE(5.9 s)。
-现在改成直接包住 `pipe.vae.decode` 计时（`validate.py` / `profile_suite.py` 均已修正）。
+现在改成直接包住 `pipe.vae.decode` 计时（现统一由 [`volta_t2iopt/runtime/timing.py`](../volta_t2iopt/runtime/timing.py) 的 `timed_decode` 实现）。
 
-> **修正后的基线拆账（1024²/9 步，227.4 s）**：
-> 9 × forward 221.5 s（97.4%） + VAE **5.26 s**（2.3%） + TE 0.33 s。
-> 之前说的"VAE 占 13%、30.5 s、第二大单笔"是基于上面那个错误口径，作废。
-> 这也解释了 S4 实测只省 4.1 s（46.4 → 42.3 s）：VAE 本来就没占那么多。
+> [!IMPORTANT]
+> **修正后的基线拆账（`1024²` / 9 步，227.4 s）**：
+> `9 × forward` **221.5 s**（97.4%） + VAE **5.26 s**（2.3%） + TE **0.33 s**。
+> 早期记录中「VAE 占 13% / 30.5 s」系漏算末次 forward 所致，已作废。这也解释了 S4 实测仅节省 4.1 s（`46.4 → 42.3 s`）。
 
 ---
 
@@ -226,15 +227,13 @@ volta-t2iopt report --what profile
 
 # 档位对照：noop≈bf16 基线 | s2=只换 GEMM | s3=+attention | v100_sm70=+VAE fp16（当年的 final）
 
-# 单个 kernel 明细 / 微基准
-zcat results/traces/trace_final_1024.json.gz > /tmp/t.json
+# 单个 kernel 明细 / 分项微基准
 volta-t2iopt report --what trace --dir results --limit 3
 volta-t2iopt microbench gemm
 volta-t2iopt microbench vae --latent results/val_hybrid_1024_9stepfinal.latent.pt
 
-# 端到端 + 质量
-volta-t2iopt validate --preset v100_sm70  --size 1024 --steps 9     # 实际取 hybrid + fp16 attn + fp16 VAE
-volta-t2iopt validate --preset noop   --size 1024 --steps 9 --tag base
-volta-t2iopt validate --preset v100_sm70 --size 1024 --steps 9 \
-  --baseline results/val_z-image-turbo_noop_1024_9step
+# 端到端与质量门限对拍
+volta-t2iopt validate --preset noop      --size 1024 --steps 9 --tag base
+volta-t2iopt validate --preset v100_sm70 --size 1024 --steps 9 --tag opt \
+  --baseline results/val_z-image-turbo_noop_1024_9step_base
 ```

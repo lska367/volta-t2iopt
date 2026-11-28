@@ -1,78 +1,87 @@
-# bench 的测量口径
+# 基准测试协议（Benchmarking）
 
-`bench` 要回答的是"**这张卡跑这个模型、这一档优化，一次出图要多久**"。
-这个数字只有满足四个条件才值得写进 README：预热过、重复过、知道离散度、知道跑的时候 GPU 在什么状态。
-下面就是这四个条件的实现方式和已知边界。
+> ← 返回 [README](../README.md) · 相关文档：[架构设计](DESIGN.md) · [Profile 快照](PROFILE_RESULTS.md) · [V100 实测记录](EVIDENCE.md)
 
-## 命令
+`volta-t2iopt bench` 回答的核心问题是：**「这张卡跑这个模型、这一档优化，一次稳定出图需要多久？」**
+
+一个性能数字必须同时满足四个条件才值得写入结论：**经过预热、多次重复、报告离散度、留存 GPU 与软件栈状态**。本文说明这四项的实现口径与已知边界。
+
+---
+
+## 常用命令
 
 ```bash
-# 单档：预热 1 轮 + 测量 3 轮，报中位数
+# 1. 单档测试：默认预热 1 轮 + 测量 3 轮，报告中位数与离散度
 volta-t2iopt bench --preset v100_sm70 --size 1024 --steps 9
 
-# A/B：每档在独立子进程里跑（显存/allocator 状态不互相污染），第一档为基准
-volta-t2iopt bench --compare noop v100_sm70 --size 1024 --steps 9
+# 2. A/B 对比：每档独立子进程运行（显存与 allocator 互不污染），第一档作为基准
+volta-t2iopt bench --compare noop v100_sm70 --size 1024 --steps 9 --markdown
 
-# 回归门限（CI 用）：超出即非 0 退出
+# 3. 多分辨率批量 A/B 对比
+volta-t2iopt bench --compare noop v100_sm70 --sizes 512 768 1024 --steps 9 --markdown
+
+# 4. 性能回归门限（超出阈值即以非 0 状态码退出）
 volta-t2iopt bench --preset v100_sm70 --assert-max-ms-per-fwd 4700
 volta-t2iopt bench --compare noop v100_sm70 --assert-min-speedup 5.0
 
-# 汇总已落盘结果
+# 5. 汇总已落盘结果
 volta-t2iopt report                 # 端到端总表
-volta-t2iopt report --compare       # 同分辨率同步数的 A/B 加速表
+volta-t2iopt report --compare       # 同分辨率、同步数的 A/B 加速表
 ```
 
-## 测什么、不测什么
+---
 
-一次出图拆成四段，报表里分开写，**不合并成一个模糊的"总时间"**：
+## 阶段拆分：测什么、不测什么
 
-| 段 | 字段 | 说明 |
+每次生成拆分为四个独立阶段，报表中分列展示，**不混为一个模糊的「总耗时」**：
+
+| 阶段 | 字段 | 说明 |
 |---|---|---|
-| 权重加载 | `load_s` | 只出现一次，不进 `ms/fwd`；日志里的加载路径/耗时由 `load_optimized` 决定 |
-| 条件准备 | `te_ms` | 文本编码或读缓存；旧版恒为 0（口径漏洞），现在是实测墙钟 |
-| 采样 | `denoise_ms` / `ms_per_fwd` | `steps` 次 forward 的 CUDA event 跨度；扩散性能的主指标 |
-| 解码 | `vae_ms` | 直接包住 `vae.decode` 计时（不靠"总数减每步间隔"估算） |
+| 权重加载 | `load_s` | 仅发生一次，不计入 `ms_per_fwd`；加载路径与耗时由 `load_optimized` 决定 |
+| 条件准备 | `te_ms` | 文本编码或读取离线条件缓存的实测墙钟耗时 |
+| 扩散采样 | `denoise_ms` / `ms_per_fwd` | `steps` 次 forward 的 CUDA Event 跨度，扩散性能的核心指标 |
+| VAE 解码 | `vae_ms` | 直接包裹 `vae.decode` 计时（不采用「总耗时 − 步间间隔之和」估算） |
 
-端到端：`end_to_end_ms = te_ms + denoise_ms + vae_ms`。
-峰值显存同时记 allocated 与 reserved：前者是真实占用，后者决定"还能不能再加一档分辨率"。
+- **端到端公式**：`end_to_end_ms = te_ms + denoise_ms + vae_ms`
+- **峰值显存**：同时记录 `allocated`（真实张量占用）与 `reserved`（PyTorch 缓存分配器保留量，决定能否继续提升分辨率）
 
-## 预热 + 重复
+---
 
+## 预热与重复策略
+
+```text
+默认值：--warmup 1 --repeats 3
 ```
---warmup 1 --repeats 3     # 默认值
-```
 
-- **预热轮不参与统计**。它存在的意义是把 SM 时钟从空闲（V100 是 135 MHz）推到稳态、
-  让 allocator 拿到缓存块、让首次 kernel 完成 JIT —— 这些都会让第一轮明显偏慢。
-  实测（512²/2 步，v100_sm70）：`--warmup 0 --repeats 1` 是 **1237 ms/fwd**（首步 1370 ms）；
-  `--warmup 1 --repeats 3` 是 **1105 ms/fwd**。冷启动多付约 12%，正好被第一轮吃掉。
-- **测量轮全部保留**，落盘字段：`latency.<key>.{n, median, mean, min, max, std, rsd_pct}`，
-  以及每轮原始值 `latency.per_run_ms_per_fwd`、每步分布 `latency.step_ms`、首步 `first_step_ms`。
-- 结论用**中位数**。`rsd_pct > 2%` 会在输出里直接警告"环境在动，请重跑"；
-  `n < 3` 会被标成冒烟测试。README 里的性能数字要求 n ≥ 3。
-- `--runs N` 是旧参数的兼容别名（等价 `--repeats N`），保留是为了不破坏已有脚本。
+- **预热轮不计入统计**：用于将 SM 时钟从空闲态（V100 为 `135 MHz`）拉升至稳态、填充显存分配器缓存块并完成首次 Kernel JIT。
+  - 实测对比（`512² / 2 steps`，`v100_sm70`）：`--warmup 0 --repeats 1` 为 **1237 ms/fwd**（首步 `1370 ms`），`--warmup 1 --repeats 3` 为 **1105 ms/fwd**——冷启动额外付出约 12% 耗时，正好由预热轮吸收。
+- **保留全部测量轮明细**：落盘字段包含 `latency.<key>.{n, median, mean, min, max, std, rsd_pct}`、每轮原始值 `latency.per_run_ms_per_fwd`、每步耗时分布 `latency.step_ms` 与首步耗时 `first_step_ms`。
+- **统计口径**：结论统一取**中位数**。当 `rsd_pct > 2%` 时自动警告环境波动；`n < 3` 视为冒烟测试，正式结论（含 README 数据）要求 `n >= 3`。
+- `--runs N` 保留为 `--repeats N` 的兼容别名。
 
-## GPU 状态留痕
+---
 
-每次 bench 落盘三处快照（`gpu_before` / `gpu_during` / `gpu_after`，来自 `nvidia-smi`）：
-SM 时钟与满频百分比、显存时钟、温度、功耗/功耗上限、`clocks_throttle_reasons.active` 位掩码。
-`gpu_before` 在加载后取，`gpu_during` / `gpu_after` 在测量轮间隙取（不进计时窗口；默认 `--gpu-samples 0` 只在测量轮首尾各采一次，传正整数按间隔采样；查询 `nvidia-smi` 时按 `CUDA_VISIBLE_DEVICES` 映射物理卡 `--id`）。
+## GPU 与软件栈状态留痕
 
-**为什么不直接拿降频位当判据**：这台 V100 + 580 驱动上，`hw_slowdown` + `hw_power_brake`
-两位在**空闲 135 MHz 时也常亮**（掩码 0x88 是常态），所以报表只陈述位，警告交给四条可验证的信号：
+每次 `bench` 自动采集三处 `nvidia-smi` 快照（`gpu_before` / `gpu_during` / `gpu_after`）：SM 时钟及满频占比、显存时钟、温度、功耗/功耗上限、`clocks_throttle_reasons.active` 降频位掩码。
 
-1. 延迟离散度 > 2%（最直接的“环境在动”信号）；
-2. 轮间 SM 时钟跳变 > 5 个百分点 **且** 延迟 rsd > 1%（两者同时成立才算真漂移）；
-3. 时钟 < 60% 满频（根本没进入稳态）；
-4. 功耗接近上限且时钟 < 95%，或温度 ≥ 85 °C。
+- `gpu_before` 在模型加载完成后采集；`gpu_during` / `gpu_after` 在测量轮间隙采集，不侵入计时窗口（默认 `--gpu-samples 0` 仅首尾采集，传正整数按间隔采样；自动按 `CUDA_VISIBLE_DEVICES` 映射物理卡 `--id`）。
 
-软件栈同样落盘（`env` 字段）：torch / CUDA / cudnn 版本、`cudnn.benchmark`、TF32 开关、
-`float32_matmul_precision`、`PYTORCH_CUDA_ALLOC_CONF`、`CUDA_VISIBLE_DEVICES`。
-这些开关会改变内核选择，不记录就无法解释两次测量为什么不一样。
+> [!WARNING]
+> **为什么不直接以硬件降频位作为异常判据？**
+> 在本机 Tesla V100 + 580 驱动环境下，`hw_slowdown` 与 `hw_power_brake` 两位在空闲 `135 MHz` 时亦常亮（掩码 `0x88` 为常态）。因此报表仅如实记录降频位，真正触发环境警告的判据为以下四条可验证信号：
+> 1. 延迟相对标准差 `rsd_pct > 2%`（最直接的环境波动信号）；
+> 2. 轮间 SM 时钟跳变超过 5 个百分点 **且** 延迟 `rsd_pct > 1%`；
+> 3. SM 时钟低于 60% 满频（未能进入稳态）；
+> 4. 功耗逼近上限且时钟 `< 95%`，或 GPU 温度 `>= 85 °C`。
+
+软件栈关键开关同步落盘至 `env` 字段：`torch` / `CUDA` / `cuDNN` 版本、`cudnn.benchmark`、TF32 开关、`float32_matmul_precision`、`PYTORCH_CUDA_ALLOC_CONF`、`CUDA_VISIBLE_DEVICES`，确保跨天对比可追溯。
+
+---
 
 ## 输出示例
 
-```
+```text
 == bench ==
 z-image-turbo | preset v100_sm70 | 1024px / 9 step | warmup 1 + repeats 3
 加载    8.3 s | 条件准备  0.00 s
@@ -83,14 +92,12 @@ z-image-turbo | preset v100_sm70 | 1024px / 9 step | warmup 1 + repeats 3
 每步中位 4568 ms | 首步 4559 ms | 墙钟 42.00 s
 ```
 
-## 已知边界（诚实清单）
+---
 
-- **时间只测一个 prompt / 一个 seed**。`bench` 是性能工具，不做 5 条 prompt 的质量矩阵；
-  质量协议在 `validate` + `fp32-ref` 那边，prompt 表见 `prompts.py`。
-- **时钟采样是点采样**，只在每轮之间（`gpu_during` / `gpu_after`）各一次，不做逐 step 的
-  功耗/时钟曲线——把 50–100 ms 的 `nvidia-smi` 调用塞进热路径会污染计时。因此“轮间时钟跳变”
-  只在延迟也离散时才算信号（见上文第 2 条）。
-- **多卡 / MPS 不在覆盖范围**：本库只在单卡上验证过，多卡需要按 rank 分别落盘与汇总。
-- `--compare` 每档一个子进程，总耗时是各档之和；别在 `--compare` 里再套 `--compare`。
-- 落盘 JSON 的 `kind` 字段区分 `bench` / `validate` / `profile`；
-  没有 `kind` 的历史产物（脚本时代）在报表里标 `legacy`，只按字段形状兜底识别。
+## 已知边界
+
+- **单 Prompt / 单 Seed 测速**：`bench` 专注性能回归，不执行多 Prompt 画质矩阵；画质验收由 `validate --fp32-ref` 负责，固定 5 条标准 Prompt 定义见 [`volta_t2iopt/prompts.py`](../volta_t2iopt/prompts.py)。
+- **离散点采样**：时钟/功耗仅在轮间采集，不塞入逐 step 热路径（避免 50–100 ms 的 `nvidia-smi` 调用污染计时）。
+- **单卡范围**：当前仅在单卡环境验证，多卡或 MPS 需按 rank 分别落盘汇总。
+- **`--compare` 子进程隔离**：每档独立子进程，总耗时为各档之和，不支持嵌套 `--compare`。
+- **历史产物兼容**：落盘 JSON 通过 `kind` 字段区分 `bench` / `validate` / `profile`；早期脚本时代无 `kind` 字段的产物在报表中标注为 `legacy` 并按字段形状兜底解析。

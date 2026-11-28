@@ -1,128 +1,141 @@
-# 架构
+# 架构设计（Design）
 
-## 一句话
+> ← 返回 [README](../README.md) · 相关文档：[基准协议](BENCHMARKING.md) · [优化方案](OPTIMIZATION_PLAN.md) · [迁移记录](MIGRATION.md) · [使用案例](../example/README.md)
 
-把"bf16-native 模型 + 没有 bf16 张量核的卡"这条不匹配，拆成**可判定、可回滚、有理由**的三件事：
-探针（缺什么）→ pass（怎么补）→ gate（补对了吗）。
+## 一句话定位
 
-## 分层与依赖方向
+将「`bf16`-native 扩散模型 + 缺少 `bf16` Tensor Core 的 GPU」这一硬件—模型失配问题，拆解为**可判定、可回滚、可解释**的三段闭环：
 
-```
+**硬件探针（缺什么） → 优化 Pass（怎么补） → 质量门限（补对了吗）**
+
+---
+
+## 分层与单向依赖
+
+```text
 capability.py  ──►  config.py  ──►  passes/  ──►  runtime/  ──►  cli/
 （唯一读硬件）      （策略+preset）   （改模型）     （加载/计时/出图）   （参数解析）
                                         │
-                                        ├──► analysis/（trace / 逐层统计）
+                                        ├──► analysis/（trace 归因 / 逐层统计）
                                         └──► validate/（SSIM / relL2 / gate）
 ```
 
-四条规矩，都是为了让"优化"这件事可复核：
+四条硬约束保证优化行为可复核、可预测：
 
-1. **只有 `capability` 读硬件**。pass 里出现 `torch.cuda.get_device_capability()` 就算 bug ——
-   那意味着同一个 preset 在不同机器上行为不可预测。
-2. **pass 之间不互相调用**。需要共享状态就放 `Context.state`，顺序由 `passes/__init__.py` 的注册顺序决定。
-3. **`session` 是唯一的编排者**：负责顺序、失败降级（一个 pass 抛异常不影响其它）、回滚。
-4. **analysis / validate 不修改模型**，只读。所以它们可以在任意档位上重复跑。
+1. **只有 `capability` 读硬件**：任何 Pass 中直接调用 `torch.cuda.get_device_capability()` 均视为 Bug——那会导致同一 preset 在不同机器上出现不可预测的静默分叉。
+2. **Pass 之间不互相调用**：跨 Pass 共享信息一律通过 `Context.state` 传递；执行顺序由 `passes/__init__.py` 的注册顺序统一决定。
+3. **`OptimizationSession` 是唯一编排者**：负责按序执行 Pass、单点异常降级（单个 Pass 失败不影响其余 Pass）、汇总自述报告与逆序回滚。
+4. **`analysis/` 与 `validate/` 只读不改模型**：可在任意档位上重复执行，不引入副作用。
 
-## 能力决策表（`auto` preset）
+---
 
-| 模型原生精度 | 卡的张量核 | 结论 |
+## 能力决策表（`preset="auto"`）
+
+| 模型原生精度 | GPU 张量核能力 | 自动决策 |
 |---|---|---|
-| bf16 | fp16 有、bf16 无（sm_70/75） | 三个 pass 全开（这就是本库存在的原因） |
-| bf16 | 两种都有（sm_80+） | 全关：bf16 已在张量核上，迁移只多一次类型转换 |
-| fp16 | fp16 有 | 全关：已经是原生精度 |
-| 任意 | 连 fp16 张量核都没有（sm_60/61） | 全关，并在 notes 里明说"本库无收益" |
+| `bf16` | `fp16` 有、`bf16` 无（`sm_70` / `sm_75`） | 三个 Pass 全开（本库核心目标场景） |
+| `bf16` | 两种均有（`sm_80+`） | 全关：`bf16` 已在张量核上，迁移反增转换开销 |
+| `fp16` | `fp16` 有 | 全关：模型已是原生 `fp16`，无需跨精度迁移 |
+| 任意 | 无 `fp16` 张量核（`sm_60` / `sm_61`） | 全关，并在 `notes` 中明确说明无收益 |
 
-决策与理由一起进 `OptimizerConfig.notes`，`sess.summary()` 会原样打印。
-`probe(measure=True)` 会额外真跑 GEMM/SDPA 微基准，把"实测 bf16/fp16 = 0.12×"这种数字写进 notes。
+决策与理由一并写入 `OptimizerConfig.notes`，`sess.summary()` 会原样输出。调用 `probe(measure=True)` 时会额外实测 GEMM / SDPA 微基准，并将实测倍率（如 `bf16/fp16 = 0.12×`）一并记录。详见可运行示例 [`example/01_probe_and_policy.py`](../example/01_probe_and_policy.py)。
 
-## pass 契约（`passes/base.py`）
+---
+
+## Pass 契约（`volta_t2iopt/passes/base.py`）
 
 ```python
-class Pass:
+class Pass(ABC):
     name: ClassVar[str]
-    def applicable(self) -> tuple[bool, str]   # (是否适用, 不适用的原因)
-    def apply(self) -> PatchResult             # 幂等；异常自己兜住
-    def revert(self) -> None                   # 包括全局状态
+
+    def applicable(self) -> tuple[bool, str]: ...  # (是否适用, 不适用的原因)
+    def apply(self) -> PatchResult: ...            # 幂等；异常自行捕获并降级
+    def revert(self) -> None: ...                  # 还原模块与全部全局状态
 ```
 
-`PatchResult` 里必须带：`applied / modules / reason / details / notes`。
-这不是日志洁癖 —— 同一条命令在不同卡上跑出来的报告应该能解释"为什么这台机器快了 5.4 倍、
-那台机器一倍没变"，否则它就只是个静默的猴子补丁集合。
+每个 Pass 执行后返回 `PatchResult`（含 `applied`、`modules`、`reason`、`details`、`notes`），确保同一条命令在不同硬件上的输出都能直接解释「为什么这台机器提速 5.3×，那台机器保持 1.0×」。
 
-### 顺序
+### 执行顺序
 
-| # | pass | 为什么在这个位置 |
-|---|---|---|
-| 1 | `hybrid_linear` | 先换 GEMM：它决定了显存占用（权重变 fp16），后面的 pass 都在此基础上测 |
-| 2 | `attn_fp16` | 全局函数重定向，与模块结构无关，放在结构改动之后 |
-| 3 | `decoder_fp16` | 只碰 VAE，与前两者正交（若加载时已给 fp16，这里就是 no-op） |
+| 顺序 | Pass | 排序依据 |
+|---:|---|---|
+| 1 | `hybrid_linear` | 先替换 GEMM：决定主干权重显存占用（转 `fp16`），后续 Pass 均在此基础上生效 |
+| 2 | `attn_fp16` | 全局函数重定向，与模块树结构解耦，放在结构改动之后 |
+| 3 | `decoder_fp16` | 仅作用于 VAE，与前两者正交（若加载时已按 `fp16` 加载则自动 no-op） |
 
-### 回滚的代价
+### 回滚的显存权衡
 
-`hybrid_linear` 默认**不保留**原 bf16 权重：11.7 GiB 的 bf16 transformer 与 5.9 GiB 的 fp16 同时驻留，
-会让峰值显存从 12.3 GiB 涨到 23.9 GiB（实测），32 GB 卡上 1024² 就没余量了。
-因此 `revert()` 通过 `device="meta"` 直接用 fp16 权重重建 `nn.Linear`（等价到 bf16 舍入精度，避免在 CPU 上分配临时 fp32 权重）。
-显存充裕、或做需要精确回滚的实验时，传 `keep_originals = true`（preset 里可配）。
+> [!NOTE]
+> `hybrid_linear` 默认**不保留**原始 `bf16` 权重副本：11.7 GiB 的 `bf16` transformer 与 5.9 GiB 的 `fp16` 权重同时驻留，会使 V100 峰值显存从 `12.3 GiB` 涨至 `23.9 GiB`，导致 32 GB 显卡在 `1024²` 下余量紧张。
+> 因此 `revert()` 默认在 `meta` 设备上基于 `fp16` 权重重建 `nn.Linear`（等价至 `bf16` 舍入精度，且不在 CPU 侧分配临时 `fp32` 权重）。若显存充裕且需要逐比特精确回滚，可在 preset 中配置 `keep_originals = true`。
 
-## 适配器（`models/`）
+---
+
+## 模型适配器（`volta_t2iopt/models/`）
 
 ```python
-class ModelAdapter:
-    def load(...) -> pipe          # 精度在加载时就定好，别"先 bf16 读进来再全量转"
-    def denoiser(pipe) -> nn.Module
-    def decoder(pipe) -> nn.Module | None
-    def encode(pipe, prompt) -> GenerationConditions
-    def run(pipe, conditions, *, size, steps, seed, ...) -> list[Image]
+class ModelAdapter(ABC):
+    def load(...) -> pipe: ...          # 精度在加载时即确定，避免先全量读 bf16 再转换
+    def denoiser(pipe) -> nn.Module: ...
+    def decoder(pipe) -> nn.Module | None: ...
+    def encode(pipe, prompt) -> GenerationConditions: ...
+    def run(pipe, conditions, *, size, steps, seed, ...) -> list[Image]: ...
 ```
 
-接入一个新模型 = 写一个 40–80 行的文件（`AnimaAdapter` 之类的），**pass 层一行都不用改**。
-`generic.py` 是兜底：任何有 `vae + (transformer|unet)` 的 diffusers pipeline 都能跑，
-但它只保证"能跑、能被优化"，不保证输出语义与官方 pipeline 一致。
+- 接入新模型只需新增一个约 40–80 行的适配器文件（实现以上 5 个方法），**Pass 层一行代码都不用改**。完整可运行模板见 [`example/06_custom_model_adapter.py`](../example/06_custom_model_adapter.py)。
+- [`GenericAdapter`](../volta_t2iopt/models/generic.py) 作为兜底适配器，支持任意包含 `vae` 与 `transformer`/`unet` 属性的 `diffusers` pipeline；它保证“可优化、可运行”，但不承诺与特定官方 pipeline 的所有参数语义完全一致。
 
-## 计时口径（`runtime/timing.py`）
+---
 
-- 每步用 CUDA event 在 `callback_on_step_end` 打点，读取事件与墙钟前先 `torch.cuda.synchronize()`（保证 `output_type="latent"` 口径一致）；
-- **VAE 单独包住 `vae.decode`**：`denoise = total − vae`，绝不用"总数 − 每步间隔之和"
-  （callback 不覆盖最后一次 forward，这个错误曾把 VAE 记成 30.5 s，真实 5.26 s）；
-- 微基准测速统一复用 `bench_cuda()`；没有 CUDA 时 `Mark` 自动退回 `perf_counter`，所以计时逻辑本身可以在 CPU 上被测。
+## 计时、分析与验收口径
 
-## 分析（`analysis/`）
+### 计时（`volta_t2iopt/runtime/timing.py`）
 
-| 模块 | 干什么 | 口径要点 |
+- 每步在 `callback_on_step_end` 用 CUDA Event 打点，读取耗时与墙钟前先 `torch.cuda.synchronize()`，确保 `output_type="latent"` 与 `"pil"` 口径一致。
+- **VAE 单独包裹 `vae.decode` 计时**：`denoise = total - vae`，绝不用「总耗时 − 每步间隔之和」估算（callback 不覆盖末次 forward，该错误曾将 VAE 误记为 `30.5 s`，实际仅 `5.26 s`）。
+- 微基准统一复用 `bench_cuda()`；无 CUDA 时 `Mark` 自动回退到 `perf_counter`，保证计时逻辑可在 CPU 单测中完整验证。
+
+### 分析（`volta_t2iopt/analysis/`）
+
+| 模块 | 职责 | 关键口径 |
 |---|---|---|
-| `trace.py` | chrome trace → kernel 分类统计 | 只算 `ph=X, cat=kernel`；attention 先判（`fmha_*_sm70` 里同时有 `cutlass` 和 `sm70`，先判 GEMM 会错桶） |
-| `layer_stats.py` | 逐层 `|x|max / |out|max / rowsum` → 需要多少 k | 只能在未替换的模型上用（替换后不是 `nn.Linear`）；结束后通过 `remove()` 彻底卸载 hook |
-| `profiler.py` | 第一次 forward 挂 profiler，第二次记干净墙钟 | 空转率会被 profiler 放大，只能用来判断"值不值得挖"；`try/finally` 保证异常也恢复 forward 与 hook |
-| `report.py` | 汇总 JSON → 终端/markdown 表 | — |
+| `trace.py` | Chrome trace → Kernel 分类统计 | 仅统计 `ph=X, cat=kernel`；**先判 attention 再判 GEMM**（避免 `fmha_*_sm70` 因含 `cutlass`/`sm70` 被误归入 GEMM） |
+| `layer_stats.py` | 逐层统计 `\|x\|max` / `\|out\|max` / `rowsum` 与所需 $k$ | 仅用于未替换的原始模型（替换后已非 `nn.Linear`）；结束后通过 `remove()` 彻底卸载 hook |
+| `profiler.py` | 第 1 次 forward 挂 profiler，第 2 次记干净墙钟 | Profiler 会放大空转率，绝对时间以干净墙钟为准；`try/finally` 确保异常也恢复 forward 与 hook |
+| `report.py` | 汇总落盘 JSON → 终端 / Markdown 表格 | 支持 `bench` / `profile` / `trace` 与 `--compare` A/B 加速表 |
 
-## 验收（`validate/`）
+### 质量门限（`volta_t2iopt/validate/`）
 
-`GateCriteria` 的默认值来自实测，不是愿望：
+`GateCriteria` 的默认阈值完全基于实测数据设定（示例见 [`example/05_quality_gate_and_prescale.py`](../example/05_quality_gate_and_prescale.py)）：
 
-| 检查 | 默认 | 依据 |
+| 检查项 | 默认行为 | 实测依据 |
 |---|---|---|
-| `ssim >= 0.98` | **判** | 对 fp32 真值：bf16 0.968 → 最终版 0.982 |
-| 无 inf/nan | **判** | fp16 溢出是硬失败，不是精度问题 |
-| `latent relL2` | **只报** | 1 次 forward 就有 2.7e-2（扩散放大差异），历史写的 2e-3 在 latent 尺度上从未成立 |
-| `latency_ratio` | 可选 | 给 `--max-latency-ratio` 才判 |
+| `ssim >= 0.98` | **参与判定** | 对 `fp32` 真值：`bf16` 基线 `0.968` → 最终优化版 `0.982` |
+| 无 `inf` / `nan` | **参与判定** | `fp16` 溢出属于硬失败，而非精度误差 |
+| `latent relL2` | **仅报告、不判定** | 单次 forward 即有 `2.7e-2`（扩散过程会放大步间微小差异）；实现正确性应以单层 GEMM 误差（`microbench gemm-error`，约 `1e-4`）核验 |
+| `latency_ratio` | 可选判定 | 仅在显式传入 `--max-latency-ratio` / `max_latency_ratio` 时启用 |
 
-## 新增一个 pass 的检查表
+---
 
-1. `passes/<name>.py`，`@register`，`name` 唯一；
-2. `applicable()` 里写清**不适用的原因**（一句话，能贴进报告）；
-3. `apply()` 幂等；记录 undo 状态；把显存/数量等可核对的数字放进 `details`；
-4. `revert()` 必须能卸掉**所有**副作用，包括全局 flag（例如
-   `torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction`）；
-5. 在 `presets/*.toml` 里给一个开关位置；
-6. 加一个 CPU-only 单测：apply → 断言效果 → revert → 断言复原；再画一张"适用/不适用"的真值表。
+## 新增 Pass 检查清单
+
+1. 在 `volta_t2iopt/passes/<name>.py` 中实现 `Pass` 子类，使用 `@register` 注册并确保 `name` 唯一。
+2. 在 `applicable()` 中返回清晰的一句话不适用原因，便于直接展示在会话报告中。
+3. 保证 `apply()` 幂等，记录完整的 undo 状态，并将模块数/显存等可核对数据写入 `PatchResult.details`。
+4. 保证 `revert()` 彻底撤销全部副作用，包括全局开关（如 `torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction`）。
+5. 在 `volta_t2iopt/presets/*.toml` 中为新 Pass 添加配置项。
+6. 补充 CPU-only 单元测试：验证 `apply → 断言生效 → revert → 断言复原`，并覆盖适用/不适用真值表。
+
+---
 
 ## 测试策略
 
-| 层 | 方式 | 现状 |
+| 层级 | 方式 | 当前状态 |
 |---|---|---|
-| 决策 / 配置 / pass 契约 / 指标 / 分类 / 计时 / 报表 | CPU-only pytest，不加载模型 | 100 个用例 |
-| 端到端 | `volta-t2iopt bench --size 512 --steps 2`（约 30 s，含预热 + 3 轮） | 手工，见 README |
-| 质量 | `validate --fp32-ref` + gate | 手工，需 fp32 权重 |
-| 性能回归 | `bench --compare noop v100_sm70 --assert-min-speedup 5.0`（每档独立子进程） | 手工 |
+| 决策 / 配置 / Pass 契约 / 指标 / 分类 / 计时 / 报表 | CPU-only `pytest`（无需 GPU 与模型权重） | **102 个用例** |
+| 端到端冒烟 | `volta-t2iopt bench --size 512 --steps 2`（含预热 + 3 轮，约 30 s） | 手工真机验证 |
+| 质量回归 | `volta-t2iopt validate --fp32-ref ...` + `GateCriteria` | 手工真机验证（需 `fp32` 权重） |
+| 性能回归 | `volta-t2iopt bench --compare noop v100_sm70 --assert-min-speedup 5.0` | 手工真机验证（独立子进程） |
 
-不做假 CI：这个仓库的 GPU 测试是"人跑一次、把数字写进文档"，因为唯一一块 V100 是共享的。
+> [!TIP]
+> 本仓库不伪造 GPU CI：共享单卡 V100 上的实测结果均按统一协议采集并归档至文档与 `results/`，详见 [基准测试协议](BENCHMARKING.md)。

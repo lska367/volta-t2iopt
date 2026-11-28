@@ -1,25 +1,27 @@
 # 从脚本集合到库：迁移记录（2026-11-13）
 
-原来 `t2i/` 下是 17 个脚本，优化逻辑以三种形式散落：
+> ← 返回 [README](../README.md) · 相关文档：[架构设计](DESIGN.md) · [优化方案](OPTIMIZATION_PLAN.md) · [使用案例](../example/README.md)
 
-- **策略写在环境变量里**：`T2I_HYBRID=0` / `T2I_FP16_ATTN=0` 藏在算子的 `import` 之后；
-- **档位定义写在某个脚本的字典里**：`profile_suite.py` 的 `VARIANTS`；
-- **同一个函数复制三份**：`classify()` 在 `analyze_trace.py` 和 `profile_zimage.py` 各一份，
-  `kernel_stats` 在两处同构实现。
+早期 `t2i/` 目录下包含 17 个独立脚本，存在三类工程债务：
 
-重构后：逻辑进库（`volta_t2iopt/`），脚本要么变 CLI 子命令，要么作为证据留在 `benchmarks/`。
-`t2i/` 目录已删除（历史提交里还能找到）。
+- **策略藏在环境变量中**：`T2I_HYBRID=0` / `T2I_FP16_ATTN=0` 散落在算子 `import` 之后，难以审计；
+- **档位定义硬编码在脚本字典里**：例如 `profile_suite.py` 中的 `VARIANTS`；
+- **核心逻辑重复拷贝**：`classify()` 与 `kernel_stats()` 在 `analyze_trace.py` 与 `profile_zimage.py` 中各维护一份。
 
-## 命令对照
+重构后，全部优化逻辑收口至 `volta_t2iopt/` 库，原脚本按职责演进为 CLI 子命令或 `benchmarks/` 分项微基准，`t2i/` 目录已清理（可在 Git 历史中查阅）；面向用户的交互示例统一整理在 [`example/`](../example/README.md)。
 
-| 旧 | 新 |
+---
+
+## 新旧命令对照
+
+| 旧脚本命令 | 现行 CLI 命令 |
 |---|---|
 | `python t2i/build_cache.py` | `volta-t2iopt cache all` |
 | `python t2i/bench_zimage.py --dtype fp16 --size 1024` | `volta-t2iopt bench --preset noop --path <fp16 权重>` |
-| `python t2i/sweep_zimage.py --dtype bf16 --sizes 1024 768 --steps 9` | `volta-t2iopt bench --preset noop --size 1024 --steps 9`（逐组合跑） |
+| `python t2i/sweep_zimage.py --dtype bf16 --sizes 1024 768 --steps 9` | `volta-t2iopt bench --compare noop v100_sm70 --sizes 768 1024 --steps 9` |
 | `python t2i/sweep_sdxl.py` | `volta-t2iopt bench --model sdxl-turbo` |
 | `python t2i/validate.py --mode hybrid --size 1024 --steps 9 --tag opt` | `volta-t2iopt validate --preset v100_sm70 --size 1024 --steps 9 --tag opt` |
-| `python t2i/validate.py --compare A B` | `volta-t2iopt validate ... --baseline A`（判定逻辑进 `validate/gate.py`） |
+| `python t2i/validate.py --compare A B` | `volta-t2iopt validate ... --baseline A`（门限逻辑收口至 `validate/gate.py`） |
 | `python t2i/profile_zimage.py --hybrid` | `volta-t2iopt profile --preset v100_sm70 --size 1024` |
 | `python t2i/profile_suite.py --variant final --size 1024` | `volta-t2iopt profile --preset v100_sm70 --size 1024` |
 | `python t2i/profile_suite.py --report` | `volta-t2iopt report --what profile` |
@@ -30,68 +32,66 @@
 | `python t2i/check_vae.py --latent X` | `volta-t2iopt microbench vae --latent X` |
 | `T2I_HYBRID=0 T2I_FP16_ATTN=0 ...` | `--preset noop`，或 `VOLTA_T2IOPT_DISABLE=hybrid_linear,attn_fp16` |
 
-档位也从字典变成了文件：`presets/{noop,s2,s3,v100_sm70}.toml`，可以 diff、可以拷到别的机器上跑对照。
+档位定义已由脚本字典改为可读可 diff 的 TOML 文件：`volta_t2iopt/presets/{noop,s2,s3,v100_sm70}.toml`（亦支持传入自定义 `.toml` 路径，示例见 [`example/custom_preset.toml`](../example/custom_preset.toml)）。
 
-## 重构时修掉的 3 个口径问题
+---
 
-这三个都不是"搬家弄坏了"，而是搬家过程中被测试/复跑抓出来的**原有问题**。
+## 重构期间修复的 3 个历史口径问题
 
-### 1. `classify()` 的顺序：fmha 被算进了 GEMM 桶
+以下问题均属于脚本时代遗留的原有缺陷，在重构与单元测试复核过程中被定位并修复：
 
-`_GEMM` 正则里含 `cutlass` 和 `sm70`，而 sm_70 的 attention kernel 名字是
-`fmha_cutlassF_f16_aligned_32x128_rf_sm70` —— 两个特征都命中，而旧实现**先判 GEMM**。
-用历史 trace 复核（`results/traces/trace_final_1024.json.gz`，kernel 总时间 4.60 s）：
+### 1. `classify()` 匹配顺序：`fmha` 被误归入 GEMM 桶
 
-| 口径 | gemm | attn | elt |
-|---|---|---|---|
-| 旧（先 GEMM） | 3.36 s | —（被并进去） | 1.23 s |
-| 新（先 attention） | **2.35 s** | **1.02 s** | 1.23 s |
+`_GEMM` 正则包含 `cutlass` 与 `sm70`，而 `sm_70` 的 attention 内核名为 `fmha_cutlassF_f16_aligned_32x128_rf_sm70`，旧实现**先判 GEMM** 导致 attention 被吞进 GEMM 桶。使用历史 trace（`results/traces/trace_final_1024.json.gz`，总计 `4.60 s`）复核：
 
-修正后的分桶与文档里手写的结论（gemm 2338 + fmha 1017 + elt 1233 ms）一致。
-bf16 档不受影响：它的 attention 走 math 后端，本来就是 `volta_sgemm`，归 gemm 是对的。
+| 口径 | GEMM | Attention | Elementwise |
+|---|---:|---:|---:|
+| 旧（先判 GEMM） | 3.36 s | —（被并入 GEMM） | 1.23 s |
+| **新（先判 Attention）** | **2.35 s** | **1.02 s** | **1.23 s** |
 
-### 2. latent `relL2 < 2e-3` 这条门限从来没成立过
+修正后分桶与人工核对结果（GEMM `2338 ms` + fmha `1017 ms` + elt `1233 ms`）完全一致。`bf16` 档位不受影响（其 attention 退化为 math 后端的 `volta_sgemm`，归入 GEMM 符合事实）。
 
-`OPTIMIZATION_PLAN.md` §4 把 latent relL2 2e-3 写成验收线。用历史产物一算：
+### 2. Latent `relL2 < 2e-3` 门限从未在采样尺度成立
 
-| 对比 | 1 次 forward | 9 步 |
-|---|---|---|
-| bf16 vs fp16-hybrid latent relL2 | 2.7e-2 | 8.1e-2 |
+早期 [`OPTIMIZATION_PLAN.md`](OPTIMIZATION_PLAN.md) 将 latent `relL2 < 2e-3` 写为验收线，但历史产物实测显示：
 
-扩散采样会把每步微小差异放大，所以 latent 尺度的 relL2 只能当**诊断**。
-2e-3 那个量级真正成立的地方是**单层 GEMM**（`microbench gemm-error`：fp16 路径 2e-4，bf16 路径 1.7e-3）。
-现在 `GateCriteria.max_rel_l2` 默认 `None`（只报不判），要卡就显式传。
+| 对比对象 | 1 次 Forward | 9 步采样 |
+|---|---:|---:|
+| `bf16` vs `fp16-hybrid` latent `relL2` | `2.7e-2` | `8.1e-2` |
 
-### 3. 保留原权重做回滚，会把峰值显存翻倍
+扩散采样会逐 step 放大微小数值差异，latent 尺度 `relL2` 仅适合作为诊断指标；`1e-4`~`2e-3` 真正成立的层次是**单层 GEMM**（`volta-t2iopt microbench gemm-error` 实测：`fp16` 路径 `2e-4`，`bf16` 路径 `1.7e-3`）。现 `GateCriteria.max_rel_l2` 默认设为 `None`（仅报告不判定），需卡阈值时显式传入即可。
 
-第一版 `revert()` 依赖"保留被替换掉的 `nn.Linear`"。在 V100 上实测：
-512²/2 步峰值从 23.9 GiB → **12.3 GiB**（改成默认不保留之后），因为 11.7 GiB 的 bf16
-transformer 和不保留时释放掉的权重同时驻留。
-现在默认不保留，`revert()` 用 fp16 权重重建 `nn.Linear`（等价到 bf16 舍入）；需要精确回滚传 `keep_originals`。
+### 3. 默认保留原始权重导致回滚峰值显存翻倍
 
-## 删除的脚本与原因
+初版 `revert()` 通过保留被替换的原始 `nn.Linear` 实现回滚，导致 `11.7 GiB` 的 `bf16` 权重与新权重同时驻留显存。V100 实测 `512² / 2 steps` 峰值显存从 `23.9 GiB` 降至 **12.3 GiB**（改为默认不保留原权重、`revert()` 时由 `fp16` 权重经 `meta` 设备重建 `nn.Linear` 后）。需要逐比特精确回滚时可通过 preset 参数 `keep_originals = true` 开启。
 
-| 脚本 | 原因 |
+---
+
+## 已清理脚本去向
+
+| 原脚本 | 去向与说明 |
 |---|---|
-| `bench_hybrid.py` | 引用 `hybrid_linear.load_k_map` —— 那是"静态 k 表"版本的残留，函数在方案改成在线预缩放时就删了，脚本早已失效 |
-| `sweep_zimage.py` / `sweep_sdxl.py` | 被 `bench` + preset 覆盖（多分辨率循环留给 shell/CLI） |
-| `bench_zimage.py` | 被 `bench` 覆盖（分阶段计时口径已进 `runtime/timing.py`） |
-| `profile_zimage.py` / `profile_suite.py` / `analyze_trace.py` | 合并为 `analysis/profiler.py` + `analysis/trace.py` + `cli/{profile,matrix}.py`，`classify`/`kernel_stats` 去重 |
-| `build_cache.py` / `loader.py` / `prompts.py` | 进 `runtime/cache.py`、`runtime/loader.py`、`prompts.py`（缓存支持旧文件名，迁移期不用重建） |
-| `check_*.py` / `microbench_gemm.py` | 进 `benchmarks/`，成为可被 CLI 调用的证据脚本 |
-| `validate.py` | 拆成 `validate/metrics.py`（指标）+ `validate/gate.py`（门限）+ `runtime/generate.py`（跑与落盘） |
+| `bench_hybrid.py` | 已删除：引用已废弃的静态表函数 `hybrid_linear.load_k_map`，早于重构前即失效 |
+| `sweep_zimage.py` / `sweep_sdxl.py` | 由 `volta-t2iopt bench` + `--compare` / `--sizes` 覆盖 |
+| `bench_zimage.py` | 由 `volta-t2iopt bench` 与 `runtime/timing.py` 覆盖 |
+| `profile_zimage.py` / `profile_suite.py` / `analyze_trace.py` | 合并至 `analysis/{profiler,trace}.py` 与 `cli/{profile,matrix,report}.py`，去重 `classify`/`kernel_stats` |
+| `build_cache.py` / `loader.py` / `prompts.py` | 迁入 `runtime/{cache,loader}.py` 与 `prompts.py`（兼容旧缓存文件名） |
+| `check_*.py` / `microbench_gemm.py` | 迁入 `benchmarks/`，通过 `volta-t2iopt microbench` 调用 |
+| `validate.py` | 拆分为 `validate/{metrics,gate}.py` 与 `runtime/generate.py` |
 
-## 复跑对照（证明重构没有改变行为）
+---
 
-同一台 V100，Z-Image-Turbo：
+## 重构等价性复跑对照
 
-| | 脚本时代 | 重构后（本库） |
-|---|---|---|
-| 1024²/9 步总时间 | 42.3 s | **41.72 s** |
-| 每 forward | 4587 ms | **4537 ms** |
+同一台 Tesla V100-PCIE-32GB，Z-Image-Turbo 实测对照：
+
+| 指标 | 脚本时代 | 重构后（`volta_t2iopt`） |
+|---|---:|---:|
+| `1024²` / 9 步总时间 | 42.3 s | **41.72 s** |
+| 每 Forward | 4587 ms | **4537 ms** |
 | VAE 解码 | 1.02 s | **0.89 s** |
 | 峰值显存 | 14.1 GiB | **14.13 GiB** |
-| SSIM（对 fp32，512²/2 步） | 0.982 | **0.9822** |
-| SSIM（bf16 基线对 fp32） | 0.968 | **0.9681** |
+| SSIM（对 `fp32`，`512²` / 2 步） | 0.982 | **0.9822** |
+| SSIM（`bf16` 基线对 `fp32`） | 0.968 | **0.9681** |
 
-指标模块换了实现但算法一致（SSIM 用同一套 11×11 均值滤波），所以历史数字可直接对比。
+SSIM 沿用同一套 `11×11` 均值滤波实现，历史数字与现行库结果可直接对比。

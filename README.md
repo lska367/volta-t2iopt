@@ -134,6 +134,9 @@ with vt.optimize(pipe, preset="auto") as sess:
     ...
 ```
 
+> [!TIP]
+> 更多可运行的使用案例（含无需模型权重即可体验的硬件探测、在线预缩放防溢出、上下文回滚、自定义预设与自定义 `ModelAdapter` 模板）请查看 [`example/`](example/README.md)。
+
 ---
 
 ## 配置、预设与环境变量
@@ -194,6 +197,8 @@ volta_t2iopt/
 ├── validate/         # SSIM / PSNR / relL2 指标与 PASS/FAIL 门限
 ├── benchmarks/       # 分项微基准：gemm / prescale / attention / vae / gemm-error
 └── cli/              # probe / bench / validate / profile / matrix / report / cache / microbench
+
+example/              # 6 个渐进式使用案例 + 自定义 preset 模板（见 example/README.md）
 ```
 
 四层单向依赖：`capability → config → passes → runtime`。Pass 之间不互相调用，均由 `OptimizationSession` 统一编排、降级与回滚。
@@ -265,6 +270,7 @@ volta-t2iopt matrix --presets noop s2 s3 v100_sm70 --sizes 512 768 1024 --steps 
 
 | 文档 | 内容 |
 |---|---|
+| [`example/README.md`](example/README.md) | 6 个渐进式可运行案例（含零模型权重体验与自定义 `ModelAdapter` 模板） |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | 分层架构、Pass 契约、计时/验收口径，以及新增模型/Pass 指南 |
 | [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md) | 基准测试协议：预热/重复/中位数、GPU 状态留痕与边界说明 |
 | [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | V100 实测记录、选型依据与历史踩坑总结 |

@@ -1,11 +1,12 @@
 # Z-Image-Turbo @ V100 32GB 优化方案
 
-> **历史文档（2026-11-12，脚本时代）**：结论与实测数字全部保留，只是代码形态变了 ——
-> `t2i/*.py` 脚本已重构为 `volta_t2iopt` 库，命令对照见 [MIGRATION.md](MIGRATION.md)。
-> 文中路径已更新：`t2i/out/` → `results/`（本地产物，不入库）。
+> ← 返回 [README](../README.md) · 相关文档：[架构设计](DESIGN.md) · [Profile 快照](PROFILE_RESULTS.md) · [V100 实测记录](EVIDENCE.md) · [迁移记录](MIGRATION.md)
 
-> 现状基线（已实测，1024² / 9 步 / bf16）：**227.4 s/张**
-> 目标：**≤55 s（4×）**，力争 **≤45 s（5×）**
+> [!NOTE]
+> **历史方案与实测账本（2026-11-12，脚本时代）**：本文完整保留阶段演进、否决记录与实测数字。原 `t2i/*.py` 脚本已重构为 `volta_t2iopt` 库（命令对照见 [`MIGRATION.md`](MIGRATION.md)），产物目录已统一为 `results/`。最新多轮中位数基准请参见 [README](../README.md#实测数据与复现)。
+
+- **初始基线**（`1024²` / 9 步 / `bf16`）：**227.4 s/张**
+- **优化目标**：**≤ 55 s（4×）**，力争 **≤ 45 s（5×）**（最终实测 **42.3 s / 5.40×**；新协议中位数 **42.92 s / 5.34×**）
 
 ## 0. 现状拆解
 
@@ -50,7 +51,7 @@
 2. **fp16 混合精度比现状更准**：`relL2 vs fp32` = 2.07e-4，而 bf16 路径是 1.66e-3（fp16 尾数 10 位 > bf16 的 8 位）。
    优化不会牺牲数值质量，反而提升。
 
-## 0.2 一次 forward 的真实预算（`volta-t2iopt report --what trace results/trace_1024.json`）
+## 0.2 一次 forward 的真实预算（`volta-t2iopt report --what trace --dir results`）
 
 1024²、bf16、1 次 DiT forward，**只统计 CUDA kernel**（`key_averages()` 会把 `aten::*` 和真 kernel 重复计，不能用）：
 
@@ -120,7 +121,7 @@
 |---|---|---|---|
 | 每 forward | 24784 ms | **7953 ms** | 3.12× |
 | 去噪 9 步 | 196.9 s | **63.6 s** | |
-| VAE | 30.5 s | 13.1 s | |
+| VAE（旧口径，含第 9 次 forward） | 30.5 s（真实 5.26 s） | 13.1 s（真实 5.19 s） | |
 | 总计 | 228.4 s | **76.7 s** | **2.98×** |
 | SSIM（vs bf16） | — | 0.9838 | ≥0.98 ✓ |
 
@@ -179,7 +180,7 @@ V100(sm_70) 上 flash / cudnn 都不支持；mem-efficient 的 cutlass 内核叫
 | S3（attention → fmha fp16） | 46.4 s | 4.92× |
 | S4（VAE → fp16） | **42.3 s** | **5.40×** |
 
-每 forward：24784 → **4587 ms**（5.40×）；VAE 30.5 → **1.02 s**；峰值显存 17.6 → 14.1 GiB。
+每 forward：24784 → **4587 ms**（5.40×）；VAE（直测）5.26 → **1.02 s**；峰值显存 17.6 → 14.1 GiB。
 
 ### 质量（对 fp32 真值，512²/2 步 —— 1024² 的 fp32 transformer 加激活放不进 32 GB）
 
@@ -255,7 +256,7 @@ class HybridLinear(nn.Module):
         return (out + self.bias).to(x.dtype)   # 回 bf16，残差流精度不变
 ```
 - 权重在加载时一次性转 fp16 存好（`w_f16`），bf16 激活流不动 —— 影响面只有 GEMM 内部，好回滚。
-- 每层一个开关（环境变量 `VOLTA_T2IOPT_DISABLE=hybrid_linear/1`），能一键回 bf16 基线。
+- 通过环境变量开关（`VOLTA_T2IOPT_DISABLE=hybrid_linear`），一键回退至 `bf16` 基线。
 - **验收**：前向 24.6 → ≤8 s，且 latent 与 bf16 参考的相对 L2 误差 < 1e-2、无 inf/nan。
   （由于 fp16 比 bf16 更准，实际应好于 1e-2，按 relL2 < 2e-3 卡）
 
@@ -332,11 +333,11 @@ VAE 30.5 → ~10 s，TE 0.33 s（可缓存到 0）。
 
 | 步 | 做什么 | 机器时间 | 为什么排这里 | 验收 |
 |---|---|---|---|---|
-| **S0** | ✅ 完成：bf16 权重缓存 + prompt_embeds 存 `.pt`（**不做 fp16 缓存**，GPU 上就地转换更便宜） | ~15 min（一次性） | 冷启 **715 s → 4.3 s**（跳过 TE 后）；**注意这台机器只有 30 GB 内存**，把 20 GB 整条 pipeline 读进 RAM 会把 swap 打满、加载退化成 100 MB/s | 已出 `/home/lskam/models/z-image-turbo-bf16` + `prompt_embeds_bf16.pt` |
-| **S1** | ✅ 完成：`profile_zimage.py` + `analyze_trace.py`（结果见 §0.2 / §0.3） | ~5 min | 定出每层 k，并查明剩下 5.1 s 是 attention 的 fp32 SIMT GEMM（2.76 s）+ softmax（0.55 s）+ 元素级（1.56 s） | `out/profile_1024.json`、`out/kernels_1024.json` |
-| **S2** | ✅ 完成：`hybrid_linear.py`（fp16 张量核 + **在线自适应**预缩放）+ `validate.py` + `check_gemm_error.py` | ~2 h | GEMM 19.80 → **2.39 s**；fwd 24.8 → 7.95 s | fwd 7.95 s ✓、SSIM 0.9838 ✓、单层 relL2 2.9e-4（比 bf16 好 6×）✓ |
-| **S3** | ✅ 完成：`fp16_attention.py`，SDPA 输入转 fp16 → 走 `fmha_cutlassF_f16_sm70` | ~1 h | bf16 没有 fmha 内核，白付 fp32 SIMT GEMM | 2.89+0.54 → **1.01 s** ✓ |
-| **S4** | ✅ 完成：VAE fp16（`check_vae.py` 先验证再上线） | 40 min | 5.09 → **0.87 s**，SSIM 0.99966 | 1024²/9 步 **42.3 s = 5.40×** ✓ |
-| **S5** | 元素级融合（silu-mul / adaLN / RMSNorm+scale / 残差）—— 唯一还有肉的一块 | 1 天 | 1.22 s 中约 0.6~0.8 s 可省 | fwd 4.59 → ~3.8 s |
+| **S0** | ✅ 完成：`bf16` 权重缓存 + `prompt_embeds` 存 `.pt`（`volta-t2iopt cache all`；不做 `fp16` 缓存，GPU 上就地转换更便宜） | ~15 min（一次性） | 冷启 **715 s → 4.3 s**（跳过 TE 后）；30 GB 宿主内存下直接加载 20 GB 整条 pipeline 会触发 swap 抖动 | 已出 `$VOLTA_T2IOPT_CACHE/z-image-turbo-bf16` + `prompt_embeds_bf16.pt` |
+| **S1** | ✅ 完成：kernel 级 profile 与 trace 归因（现 `volta-t2iopt profile` / `report --what trace`，结果见 §0.2 / §0.3） | ~5 min | 定位逐层量级，查明剩余 5.1 s 为 attention `fp32` SIMT GEMM（2.76 s）+ softmax（0.55 s）+ 元素级（1.56 s） | `results/profile_1024.json`、`results/kernels_1024.json` |
+| **S2** | ✅ 完成：`hybrid_linear.py`（`fp16` 张量核 + **在线自适应**预缩放）+ `validate` + `microbench gemm-error` | ~2 h | GEMM `19.80 → 2.39 s`；fwd `24.8 → 7.95 s` | fwd 7.95 s ✓、SSIM 0.9838 ✓、单层 relL2 2.9e-4（优于 bf16 6×）✓ |
+| **S3** | ✅ 完成：`attn_fp16.py`，SDPA 输入转 `fp16` → 命中 `fmha_cutlassF_f16_sm70` | ~1 h | `bf16` 无 fmha 内核，白付 `fp32` SIMT GEMM | `2.89 + 0.54 → 1.01 s` ✓ |
+| **S4** | ✅ 完成：`decoder_fp16.py`（`microbench vae` 验证无溢出后上线） | 40 min | `5.09 → 0.87 s`，SSIM `0.99966` | `1024²`/9 步 **42.3 s = 5.40×** ✓ |
+| **S5** | 元素级融合（`silu-mul` / `adaLN` / `RMSNorm+scale` / 残差）—— 唯一还有余量的一块（待实现） | 1 天 | `1.22 s` 中约 `0.6–0.8 s` 可省 | fwd `4.59 → ~3.8 s` |
 
 S2 之前不要写 Triton kernel：纯 PyTorch 已经能拿到 20 TF 中的 17–18 TF，Triton 只在 S3 证明 GEMM 仍是主项时才值得。
