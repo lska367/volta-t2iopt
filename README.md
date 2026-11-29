@@ -69,11 +69,17 @@ Volta（`sm_70`）与 Turing（`sm_75`）架构仅支持 `fp16` Tensor Core，`b
 ```bash
 # 1. 创建虚拟环境并安装（推荐 uv，也可直接使用 pip）
 uv venv --python 3.11 .venv && source .venv/bin/activate
-uv pip install -e ".[dev]"
+uv pip install -e ".[dev,plot]"
+
+# 或按 uv.lock 精确复现依赖（已锁定 torch 2.8.0 / cu128，含 sm_70）
+uv sync --locked --extra dev --extra plot
 
 # 或使用 pip
-pip install -e ".[dev]"
+pip install -e ".[dev,plot]"
 ```
+
+> [!NOTE]
+> `pyproject.toml` 已将 torch 限制为 `<2.9`：torch 2.9+ 的 CUDA 13 wheel（含配套的 `nvidia-*-cu13` 包）不再包含 Volta kernel。若环境曾被升级过，降级 torch 后请同时卸载残留的 `nvidia-*-cu13` / `cuda-*` 包，并重装 `nvidia-cudnn-cu12`，否则卷积会报 `unable to find an engine`；`scripts/webui.sh` 启动前会自动做这项自检。
 
 ### 验证安装
 
