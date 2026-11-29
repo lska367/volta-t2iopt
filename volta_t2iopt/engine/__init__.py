@@ -2,6 +2,7 @@
 
 from .cache import PromptEmbedCache
 from .engine import InferenceEngine, VoltaT2IEngine
+from .progress import ProgressTracker
 from .scheduler import InferenceScheduler
 from .types import (
     EngineConfig,
@@ -25,6 +26,7 @@ __all__ = [
     "InferenceEngine",
     "InferenceScheduler",
     "OutputType",
+    "ProgressTracker",
     "PromptEmbedCache",
     "QueueFullError",
     "RequestValidationError",

@@ -1,0 +1,853 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Volta T2I Studio · volta-t2iopt</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c232d; --border: #2a3340;
+    --text: #e6edf3; --muted: #8b98a8; --accent: #76b900; --accent2: #4cc2ff;
+    --danger: #ff6b6b; --warn: #f2c94c; --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  button, input, textarea, select { font: inherit; color: inherit; }
+  header { display: flex; align-items: center; gap: 14px; padding: 12px 20px;
+    border-bottom: 1px solid var(--border); background: var(--panel); }
+  header h1 { font-size: 17px; margin: 0; letter-spacing: .3px; }
+  header h1 b { color: var(--accent); }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+    background: var(--panel2); border: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+  .dot.bad { background: var(--danger); }
+  .spacer { flex: 1; }
+
+  main { display: grid; grid-template-columns: 340px 1fr 300px; gap: 16px; padding: 16px;
+    height: calc(100% - 57px); }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px; overflow: auto; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted);
+    margin: 0 0 12px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 14px 0 6px; }
+  label .val { float: right; color: var(--text); font-variant-numeric: tabular-nums; }
+  textarea, input[type=number], input[type=text], select {
+    width: 100%; background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 10px; outline: none; transition: border-color .15s; }
+  textarea:focus, input:focus, select:focus { border-color: var(--accent2); }
+  textarea { resize: vertical; min-height: 96px; }
+  textarea.neg { min-height: 52px; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > * { flex: 1; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel2);
+    cursor: pointer; font-size: 12px; user-select: none; transition: all .15s; }
+  .chip:hover { border-color: var(--accent2); }
+  .chip.active { border-color: var(--accent); color: var(--accent); background: rgba(118,185,0,.08); }
+  .icon-btn { flex: 0 0 auto; width: 36px; height: 36px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel2); cursor: pointer; }
+  .icon-btn:hover { border-color: var(--accent2); }
+  .check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); flex: 0 0 auto; }
+  .btn-primary { width: 100%; margin-top: 18px; padding: 12px; border: 0; border-radius: 10px; cursor: pointer;
+    font-weight: 600; font-size: 15px; color: #0b1300; background: linear-gradient(135deg, #8fd61a, #5aa000);
+    transition: transform .08s, filter .15s; }
+  .btn-primary:hover { filter: brightness(1.08); }
+  .btn-primary:active { transform: scale(.99); }
+  .btn-primary:disabled { filter: grayscale(.7) brightness(.7); cursor: progress; }
+  .hint { font-size: 11px; color: var(--muted); text-align: center; margin-top: 6px; }
+  kbd { padding: 1px 5px; border: 1px solid var(--border); border-radius: 4px; font-size: 11px; }
+
+  /* 参考图 */
+  .dropzone { position: relative; border: 1.5px dashed var(--border); border-radius: 10px; background: var(--panel2);
+    min-height: 74px; display: flex; align-items: center; justify-content: center; gap: 10px; padding: 10px;
+    color: var(--muted); font-size: 12px; text-align: center; cursor: pointer; transition: border-color .15s, background .15s; }
+  .dropzone:hover, .dropzone.drag { border-color: var(--accent2); background: rgba(76,194,255,.06); }
+  .dropzone.has { justify-content: flex-start; text-align: left; cursor: default; border-style: solid; }
+  .dropzone img { width: 64px; height: 64px; object-fit: cover; border-radius: 6px; flex: 0 0 auto; cursor: zoom-in; }
+  .dropzone .meta { flex: 1; min-width: 0; line-height: 1.6; }
+  .dropzone .meta b { color: var(--text); font-weight: 500; }
+  .dropzone .x { position: absolute; top: 6px; right: 6px; width: 22px; height: 22px; border-radius: 50%; border: 0;
+    background: rgba(255,107,107,.15); color: var(--danger); cursor: pointer; line-height: 22px; padding: 0; }
+  .link-btn { background: none; border: 0; color: var(--accent2); cursor: pointer; padding: 0; font-size: 12px; }
+  .link-btn:hover { text-decoration: underline; }
+  .hidden { display: none !important; }
+
+  /* 中间：画布与结果 */
+  .stage { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+  .canvas { flex: 1 1 0; min-height: 320px; position: relative; overflow: hidden;
+    background: repeating-conic-gradient(#141a22 0 25%, #10151c 0 50%) 0 0/24px 24px; border-radius: var(--radius); }
+  /* 绝对定位铺满画布 + minmax(0,1fr) 行列：网格尺寸由画布决定，不会被 1024px 原图撑开 */
+  .canvas .grid { position: absolute; inset: 0; display: grid; gap: 10px; padding: 12px;
+    grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); place-items: center; }
+  .canvas img { width: 100%; height: 100%; min-width: 0; min-height: 0; object-fit: contain;
+    cursor: zoom-in; animation: fade .35s ease; filter: drop-shadow(0 8px 24px rgba(0,0,0,.5)); }
+  @keyframes fade { from { opacity: 0; transform: scale(.98); } to { opacity: 1; transform: none; } }
+  .empty { color: var(--muted); text-align: center; }
+  .empty .big { font-size: 42px; margin-bottom: 8px; opacity: .6; }
+  .overlay { position: absolute; inset: 0; display: none; flex-direction: column; align-items: center;
+    justify-content: center; gap: 14px; background: rgba(13,17,23,.72); backdrop-filter: blur(3px);
+    border-radius: var(--radius); }
+  .overlay.show { display: flex; }
+  .spinner { width: 46px; height: 46px; border-radius: 50%; border: 4px solid var(--border);
+    border-top-color: var(--accent); animation: spin .9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .progress { width: min(420px, 70%); height: 8px; background: var(--panel2); border-radius: 4px; overflow: hidden;
+    position: relative; }
+  .progress > div { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent2), var(--accent));
+    transition: width .25s ease-out; }
+  .progress.indeterminate > div { width: 30% !important; position: absolute; animation: indet 1.2s ease-in-out infinite; }
+  @keyframes indet { from { left: -30%; } to { left: 100%; } }
+  .stage-text { font-size: 15px; font-weight: 600; }
+  .step-text { font-size: 13px; color: var(--accent2); font-variant-numeric: tabular-nums; min-height: 1.4em; }
+  .elapsed { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; }
+
+  .result-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .stat { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px;
+    font-size: 12px; color: var(--muted); }
+  .stat b { color: var(--text); font-variant-numeric: tabular-nums; margin-left: 4px; }
+  .stat.hit b { color: var(--accent); }
+  .btn { padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel2);
+    cursor: pointer; font-size: 12px; }
+  .btn:hover { border-color: var(--accent2); }
+  .stages { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--panel2); }
+  .stages > div { height: 100%; }
+  .legend { display: flex; gap: 12px; font-size: 11px; color: var(--muted); margin-top: 4px; flex-wrap: wrap; }
+  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .steps-chart { display: flex; align-items: flex-end; gap: 2px; height: 46px; margin-top: 8px; }
+  .steps-chart.dense { gap: 0; }
+  .steps-chart.dense > div { border-radius: 0; }
+  .steps-chart > div { flex: 1; background: var(--accent2); opacity: .75; border-radius: 2px 2px 0 0; min-height: 2px; }
+  .steps-chart > div:hover { opacity: 1; }
+  .timing-box { flex-shrink: 0; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; }
+  .timing-box.hidden { display: none; }
+
+  .history { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 8px;
+    max-height: 168px; overflow-y: auto; }
+  .history img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 6px; cursor: pointer;
+    border: 2px solid transparent; transition: border-color .15s; }
+  .history img:hover, .history img.sel { border-color: var(--accent); }
+
+  /* 右侧：系统信息 */
+  dl.kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 0; font-size: 12px; }
+  dl.kv dt { color: var(--muted); }
+  dl.kv dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; word-break: break-all; }
+  .section + .section { margin-top: 18px; padding-top: 14px; border-top: 1px dashed var(--border); }
+  .tag { display: inline-block; margin: 2px 4px 2px 0; padding: 1px 8px; border-radius: 4px; font-size: 11px;
+    background: rgba(76,194,255,.1); color: var(--accent2); border: 1px solid rgba(76,194,255,.25); }
+  .tag.off { color: var(--muted); background: transparent; border-color: var(--border); text-decoration: line-through; }
+
+  .toast { position: fixed; right: 20px; bottom: 20px; max-width: 420px; padding: 12px 16px; border-radius: 10px;
+    background: #3a1616; border: 1px solid var(--danger); color: #ffd6d6; box-shadow: 0 8px 24px rgba(0,0,0,.4);
+    transform: translateY(150%); transition: transform .25s; z-index: 50; white-space: pre-wrap; }
+  .toast.show { transform: none; }
+  .toast.info { background: #12301a; border-color: var(--accent); color: #dff5c4; }
+
+  .lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.88); display: none; align-items: center;
+    justify-content: center; z-index: 40; cursor: zoom-out; }
+  .lightbox.show { display: flex; }
+  .lightbox img { max-width: 94vw; max-height: 94vh; border-radius: 6px; }
+
+  @media (max-width: 1200px) {
+    main { grid-template-columns: 320px 1fr; height: auto; }
+    .side-right { grid-column: 1 / -1; }
+    .canvas { min-height: 420px; }
+  }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1><b>Volta</b> T2I Studio</h1>
+  <span class="pill" id="statusPill"><span class="dot" id="statusDot"></span><span id="statusText">连接中…</span></span>
+  <span class="pill" id="modePill" title="UI 后端模式">mode: –</span>
+  <span class="spacer"></span>
+  <span class="pill" id="modelPill">model: –</span>
+  <span class="pill" id="presetPill">preset: –</span>
+</header>
+
+<main>
+  <!-- 左侧：参数面板 -->
+  <section class="card">
+    <h2>生成参数</h2>
+    <label for="prompt">Prompt</label>
+    <textarea id="prompt" placeholder="描述你想生成的画面，例如：a cinematic photo of a red panda wearing sunglasses in Tokyo at night"></textarea>
+    <div class="chips" id="examples" style="margin-top:8px"></div>
+
+    <label for="negative">Negative Prompt <span class="val" style="color:var(--muted)">可选</span></label>
+    <textarea id="negative" class="neg" placeholder="不希望出现的内容，例如：blurry, low quality"></textarea>
+
+    <label>参考图（图生图）<span class="val" style="color:var(--muted)">可选 · 支持拖拽 / 粘贴</span></label>
+    <div class="dropzone" id="refZone" tabindex="0">
+      <span id="refEmpty">🖼️ 点击上传、拖入图片，或 <kbd>Ctrl</kbd>+<kbd>V</kbd> 粘贴</span>
+      <img id="refThumb" class="hidden" alt="参考图">
+      <div class="meta hidden" id="refMeta"></div>
+      <button class="x hidden" id="refClear" title="移除参考图">×</button>
+      <input type="file" id="refFile" accept="image/*" class="hidden">
+    </div>
+    <div id="refOpts" class="hidden">
+      <label for="strength">重绘强度 strength <span class="val" id="strengthVal">0.60</span></label>
+      <input type="range" id="strength" min="0.05" max="1" step="0.05" value="0.6">
+      <div class="hint" style="text-align:left;margin-top:2px" id="strengthHint"></div>
+    </div>
+
+    <label>分辨率 <span class="val" id="sizeVal">1024 × 1024</span></label>
+    <div class="chips" id="sizeChips"></div>
+    <div class="row" style="margin-top:8px">
+      <input type="number" id="width" min="64" max="4096" step="64" value="1024" title="宽度（自动对齐到 16 的倍数）">
+      <span style="flex:0 0 auto;color:var(--muted)">×</span>
+      <input type="number" id="height" min="64" max="4096" step="64" value="1024" title="高度（自动对齐到 16 的倍数）">
+    </div>
+
+    <label for="steps">去噪步数 <span class="val" style="color:var(--muted)">1 – 200</span></label>
+    <div class="row">
+      <input type="range" id="steps" min="1" max="200" value="9">
+      <input type="number" id="stepsNum" min="1" max="200" step="1" value="9" style="flex:0 0 72px" title="精确输入步数">
+    </div>
+    <div class="chips" id="stepChips" style="margin-top:8px"></div>
+
+    <label for="cfg">CFG（guidance scale）<span class="val" id="cfgVal">默认</span></label>
+    <div class="row">
+      <input type="range" id="cfg" min="0" max="15" step="0.5" value="0">
+      <span class="check"><input type="checkbox" id="cfgAuto" checked>模型默认</span>
+    </div>
+
+    <label for="seed">随机种子</label>
+    <div class="row">
+      <input type="number" id="seed" min="0" max="2147483647" value="42">
+      <button class="icon-btn" id="diceBtn" title="随机一个种子">🎲</button>
+      <span class="check"><input type="checkbox" id="seedRandom">每次随机</span>
+    </div>
+
+    <label>生成张数 <span class="val" id="numVal">1</span></label>
+    <div class="chips" id="numChips"></div>
+
+    <button class="btn-primary" id="genBtn">✨ 生成图像</button>
+    <div class="hint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd> 快速生成</div>
+  </section>
+
+  <!-- 中间：画布 + 耗时 + 历史 -->
+  <section class="stage">
+    <div class="canvas" id="canvas">
+      <div class="grid" id="resultGrid">
+        <div class="empty"><div class="big">🖼️</div>输入 Prompt 并点击「生成图像」</div>
+      </div>
+      <div class="overlay" id="overlay">
+        <div class="spinner"></div>
+        <div class="stage-text" id="stageText">等待服务端响应…</div>
+        <div class="progress"><div id="progressBar"></div></div>
+        <div class="step-text" id="stepText"></div>
+        <div class="elapsed" id="elapsed">已用时 0.0 s</div>
+      </div>
+    </div>
+
+    <div class="timing-box hidden" id="timingBox">
+      <div class="result-bar" id="resultBar"></div>
+      <div style="margin-top:10px" class="stages" id="stagesBar"></div>
+      <div class="legend" id="stagesLegend"></div>
+      <div class="steps-chart" id="stepsChart" title="逐步去噪耗时"></div>
+    </div>
+
+    <div class="timing-box">
+      <div class="row" style="margin-bottom:8px">
+        <h2 style="margin:0;font-size:12px;color:var(--muted);letter-spacing:1px">本次会话历史</h2>
+        <span style="flex:0 0 auto"><button class="btn" id="clearBtn">清空</button></span>
+      </div>
+      <div class="history" id="history"><span style="color:var(--muted);font-size:12px">暂无记录</span></div>
+    </div>
+  </section>
+
+  <!-- 右侧：系统状态 -->
+  <aside class="card side-right">
+    <h2>系统状态</h2>
+    <div class="section">
+      <dl class="kv" id="hwKv"><dt>GPU</dt><dd>–</dd></dl>
+      <div id="passTags" style="margin-top:10px"></div>
+    </div>
+    <div class="section">
+      <h2 style="margin-bottom:8px">引擎指标 <span style="float:right;text-transform:none;letter-spacing:0" id="metricsAge"></span></h2>
+      <dl class="kv" id="metricsKv"><dt>请求数</dt><dd>–</dd></dl>
+    </div>
+    <div class="section">
+      <h2 style="margin-bottom:8px">API</h2>
+      <div style="font-size:12px;color:var(--muted)">
+        页面通过 <code>POST /v1/generate</code> 调用推理服务，同样可用
+        <code>/v1/images/generations</code>（OpenAI 兼容）。
+      </div>
+    </div>
+  </aside>
+</main>
+
+<div class="lightbox" id="lightbox"><img id="lightboxImg" alt=""></div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const API = "";  // 与 UI 同源（由 09_web_ui.py 反向代理到推理后端）
+  const LS_KEY = "volta-t2i-ui-params";
+
+  const EXAMPLES = [
+    "a cinematic photo of a red panda wearing sunglasses in Tokyo at night, neon lights",
+    "an astronaut riding a horse on mars, ultra detailed, 8k",
+    "a cozy wooden cabin in a snowy forest at dusk, warm light from windows",
+    "watercolor painting of a lighthouse on a cliff, crashing waves",
+    "portrait of an old fisherman, dramatic rim lighting, 85mm",
+  ];
+  const SIZES = [["1:1", 1024, 1024], ["1:1 小", 512, 512], ["3:4", 768, 1024], ["4:3", 1024, 768],
+                 ["16:9", 1280, 720], ["9:16", 720, 1280]];
+  const NUMS = [1, 2, 4];
+  const STEP_PRESETS = [9, 20, 50, 100, 200];
+  const clampSteps = (v) => Math.max(1, Math.min(200, Math.round(+v || 1)));
+
+  const state = { busy: false, num: 1, history: [], selected: null, progressSupported: null, ref: null };
+
+  // ---------- 工具 ----------
+  function toast(msg, kind = "error") {
+    const el = $("toast");
+    el.textContent = msg;
+    el.className = "toast show" + (kind === "info" ? " info" : "");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => (el.className = "toast"), kind === "info" ? 2500 : 6000);
+  }
+  async function api(path, opts = {}) {
+    const resp = await fetch(API + path, opts);
+    let body = null;
+    try { body = await resp.json(); } catch (_) { /* 非 JSON */ }
+    if (!resp.ok) {
+      const msg = body?.error?.message || `HTTP ${resp.status}`;
+      const err = new Error(msg); err.status = resp.status; throw err;
+    }
+    return body;
+  }
+  const fmtMs = (v) => v == null ? "–" : v >= 1000 ? (v / 1000).toFixed(2) + " s" : Math.round(v) + " ms";
+  const kv = (el, pairs) => {
+    el.innerHTML = "";
+    for (const [k, v] of pairs) {
+      const dt = document.createElement("dt"); dt.textContent = k;
+      const dd = document.createElement("dd"); dd.textContent = v ?? "–";
+      el.append(dt, dd);
+    }
+  };
+  const snapSize = (v) => Math.max(64, Math.min(4096, Math.round((+v || 64) / 16) * 16));
+
+  // ---------- 参数面板 ----------
+  function buildChips(container, items, onClick, labelOf) {
+    container.innerHTML = "";
+    items.forEach((it, i) => {
+      const c = document.createElement("span");
+      c.className = "chip"; c.textContent = labelOf(it); c.dataset.idx = i;
+      c.onclick = () => onClick(it, c);
+      container.appendChild(c);
+    });
+  }
+  function syncSizeChips() {
+    const w = +$("width").value, h = +$("height").value;
+    $("sizeVal").textContent = `${w} × ${h}`;
+    [...$("sizeChips").children].forEach((c, i) =>
+      c.classList.toggle("active", SIZES[i][1] === w && SIZES[i][2] === h));
+  }
+  function syncNumChips() {
+    $("numVal").textContent = state.num;
+    [...$("numChips").children].forEach((c, i) => c.classList.toggle("active", NUMS[i] === state.num));
+  }
+  function syncLabels() {
+    $("stepsNum").value = $("steps").value;
+    [...$("stepChips").children].forEach((c, i) => c.classList.toggle("active", STEP_PRESETS[i] === +$("steps").value));
+    const auto = $("cfgAuto").checked;
+    $("cfg").disabled = auto;
+    $("cfgVal").textContent = auto ? "默认" : (+$("cfg").value).toFixed(1);
+    $("seed").disabled = $("seedRandom").checked;
+    syncSizeChips(); syncNumChips();
+    if (state.ref) syncStrength();
+  }
+  function collectParams() {
+    return {
+      prompt: $("prompt").value.trim(),
+      negative_prompt: $("negative").value.trim() || null,
+      width: snapSize($("width").value), height: snapSize($("height").value),
+      steps: clampSteps($("steps").value),
+      guidance_scale: $("cfgAuto").checked ? null : +$("cfg").value,
+      seed: $("seedRandom").checked ? null : Math.max(0, parseInt($("seed").value || "0", 10)),
+      num_images: state.num,
+      ...(state.ref ? { image: state.ref.dataUrl, strength: +$("strength").value } : {}),
+    };
+  }
+  function applyParams(p) {
+    if (!p) return;
+    if (p.prompt != null) $("prompt").value = p.prompt;
+    $("negative").value = p.negative_prompt || "";
+    if (p.width) $("width").value = p.width;
+    if (p.height) $("height").value = p.height;
+    if (p.steps) $("steps").value = clampSteps(p.steps);
+    $("cfgAuto").checked = p.guidance_scale == null;
+    if (p.guidance_scale != null) $("cfg").value = p.guidance_scale;
+    if (p.seed != null) { $("seed").value = p.seed; $("seedRandom").checked = false; }
+    if (p.num_images) state.num = p.num_images;
+    if (p.strength != null) $("strength").value = p.strength;
+    if (p.image) setReference(p.image, "历史参考图"); else clearReference();
+    syncLabels();
+  }
+  // 参考图体积大，不写入 localStorage（配额只有约 5 MB）
+  const stripImage = ({ image, ...rest }) => rest;
+  const saveParams = () => localStorage.setItem(LS_KEY, JSON.stringify(stripImage(collectParams())));
+
+  // ---------- 参考图 ----------
+  const REF_MAX_SIDE = 2048;  // 上传前在浏览器端缩放，控制请求体大小
+  const effSteps = (steps, strength) => steps - Math.floor(Math.max(steps - steps * strength, 0));
+
+  function syncStrength() {
+    const st = +$("strength").value, steps = clampSteps($("steps").value);
+    $("strengthVal").textContent = st.toFixed(2);
+    const n = effSteps(steps, st);
+    $("strengthHint").textContent = n < 1
+      ? "⚠ 实际去噪步数为 0，请提高步数或强度"
+      : `实际去噪 ${n} / ${steps} 步 · 越小越接近参考图，越大越自由`;
+    $("strengthHint").style.color = n < 1 ? "var(--danger)" : "";
+  }
+
+  function loadImage(src) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("无法读取该图片"));
+      img.src = src;
+    });
+  }
+
+  async function setReference(src, name) {
+    try {
+      const img = await loadImage(src);
+      let dataUrl = src, w = img.naturalWidth, h = img.naturalHeight;
+      if (Math.max(w, h) > REF_MAX_SIDE || !src.startsWith("data:")) {
+        const k = Math.min(1, REF_MAX_SIDE / Math.max(w, h));
+        w = Math.round(w * k); h = Math.round(h * k);
+        const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+        cv.getContext("2d").drawImage(img, 0, 0, w, h);
+        dataUrl = cv.toDataURL("image/jpeg", 0.95);
+      }
+      state.ref = { dataUrl, w, h, name: name || "参考图" };
+      renderReference();
+    } catch (e) { toast("参考图加载失败：" + e.message); }
+  }
+
+  function setReferenceFile(file) {
+    if (!file || !file.type.startsWith("image/")) { toast("请选择图片文件"); return; }
+    const fr = new FileReader();
+    fr.onload = () => setReference(fr.result, file.name);
+    fr.readAsDataURL(file);
+  }
+
+  function clearReference() { state.ref = null; renderReference(); }
+
+  function renderReference() {
+    const r = state.ref, has = !!r;
+    $("refZone").classList.toggle("has", has);
+    $("refEmpty").classList.toggle("hidden", has);
+    ["refThumb", "refMeta", "refClear"].forEach((id) => $(id).classList.toggle("hidden", !has));
+    $("refOpts").classList.toggle("hidden", !has);
+    if (has) {
+      $("refThumb").src = r.dataUrl;
+      const kb = Math.round(r.dataUrl.length * 0.75 / 1024);
+      $("refMeta").innerHTML = "";
+      const name = document.createElement("b"); name.textContent = r.name;
+      const info = document.createElement("div"); info.textContent = `${r.w} × ${r.h} · ${kb} KB`;
+      const btn = document.createElement("button"); btn.className = "link-btn"; btn.textContent = "↔ 按参考图比例设置尺寸";
+      btn.onclick = (e) => { e.stopPropagation(); fitSizeToReference(); };
+      $("refMeta").append(name, info, btn);
+      syncStrength();
+    }
+    $("genBtn").textContent = state.busy ? "⏳ 生成中…" : (has ? "✨ 图生图" : "✨ 生成图像");
+  }
+
+  function fitSizeToReference() {
+    if (!state.ref) return;
+    const longSide = Math.max(+$("width").value, +$("height").value) || 1024;
+    const k = longSide / Math.max(state.ref.w, state.ref.h);
+    $("width").value = snapSize(state.ref.w * k); $("height").value = snapSize(state.ref.h * k);
+    syncSizeChips();
+    toast(`已按参考图比例设置为 ${$("width").value} × ${$("height").value}`, "info");
+  }
+
+  // ---------- 生成 & 实时进度 ----------
+  // 前端生成 request_id 随请求发送，生成期间轮询 GET /v1/progress/<id>，
+  // 进度完全来自服务端真实的逐步去噪回调（callback_on_step_end）与 VAE 解码钩子。
+  const STAGE_TEXT = {
+    queued: "排队中", encoding: "文本编码 / 条件缓存", denoising: "去噪中",
+    decoding: "VAE 解码中", done: "完成", error: "失败",
+  };
+  let tickTimer = null, pollTimer = null;
+  const newRequestId = () => [...crypto.getRandomValues(new Uint8Array(6))]
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+
+  function renderProgress(pg) {
+    const bar = $("progressBar");
+    if (!pg) {  // 服务端尚未登记或不支持进度端点：显示不确定态，不伪造百分比
+      bar.parentElement.classList.add("indeterminate");
+      $("stageText").textContent = state.progressSupported === false ? "处理中（后端未提供进度接口）" : "等待服务端响应…";
+      $("stepText").textContent = "";
+      return;
+    }
+    bar.parentElement.classList.remove("indeterminate");
+    bar.style.width = (pg.fraction * 100).toFixed(1) + "%";
+    let label = STAGE_TEXT[pg.stage] || pg.stage;
+    if (pg.stage === "queued" && pg.queue_position) label += `（前方 ${pg.queue_position} 个请求）`;
+    $("stageText").textContent = label;
+    const parts = [];
+    if (["denoising", "decoding", "done"].includes(pg.stage)) parts.push(`step ${pg.step} / ${pg.total_steps}`);
+    if (pg.mean_step_ms) parts.push(`${pg.mean_step_ms.toFixed(0)} ms/step`);
+    if (pg.eta_ms != null && pg.stage === "denoising") parts.push(`去噪剩余约 ${(pg.eta_ms / 1000).toFixed(1)} s`);
+    $("stepText").textContent = parts.join(" · ");
+  }
+
+  async function pollProgress(rid) {
+    try {
+      const resp = await fetch(`${API}/v1/progress/${rid}`, { cache: "no-store" });
+      if (resp.ok) { state.progressSupported = true; const pg = await resp.json(); renderProgress(pg); return pg; }
+      else {
+        // 老版本后端无此路由时，返回体里不会是 request_id 相关的 not_found
+        if (resp.status === 404 && state.progressSupported !== true) {
+          const body = await resp.json().catch(() => ({}));
+          if (/未知路由/.test(body?.error?.message || "")) state.progressSupported = false;
+        }
+        renderProgress(null);
+      }
+    } catch (_) { renderProgress(null); }
+    return null;
+  }
+
+  function setBusy(on, rid) {
+    state.busy = on;
+    $("genBtn").disabled = on;
+    $("genBtn").textContent = on ? "⏳ 生成中…" : (state.ref ? "✨ 图生图" : "✨ 生成图像");
+    $("overlay").classList.toggle("show", on);
+    clearInterval(tickTimer); clearTimeout(pollTimer);
+    if (on) {
+      const t0 = performance.now();
+      $("progressBar").style.width = "0";
+      renderProgress(null);
+      tickTimer = setInterval(() => {
+        $("elapsed").textContent = "已用时 " + ((performance.now() - t0) / 1000).toFixed(1) + " s";
+      }, 100);
+    } else {
+      $("progressBar").style.width = "100%";
+    }
+  }
+
+  // 异步任务模式：POST 立即返回 202，之后轮询进度与结果。
+  // 长任务不再受 HTTP 连接超时影响；刷新页面后也能通过 localStorage 记录的 request_id 续上。
+  const PENDING_KEY = "volta-t2i-ui-pending";
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  async function fetchResult(rid) {
+    const resp = await fetch(`${API}/v1/result/${rid}`, { cache: "no-store" });
+    if (resp.status === 202) return null;  // 仍在排队/执行
+    const body = await resp.json().catch(() => null);
+    if (!resp.ok) {
+      const err = new Error(body?.error?.message || `HTTP ${resp.status}`); err.status = resp.status; throw err;
+    }
+    return body;
+  }
+
+  async function waitForResult(rid) {
+    let netErrors = 0;
+    for (let i = 0; ; i++) {
+      const pg = state.progressSupported !== false ? await pollProgress(rid) : null;
+      const terminal = pg && (pg.stage === "done" || pg.stage === "error");
+      if (terminal || i % 8 === 0) {  // 终态立即取结果，否则每 ~2 s 兜底检查一次
+        try {
+          const res = await fetchResult(rid);
+          netErrors = 0;
+          if (res) return res;
+        } catch (e) {
+          if (e.status) throw e;              // 服务端明确报错（任务失败 / 过期）
+          if (++netErrors > 240) throw e;     // 网络持续中断约 1 分钟才放弃
+        }
+      }
+      await sleep(250);
+    }
+  }
+
+  function finishEntry(params, res) {
+    const entry = {
+      id: res.request_id, params: { ...params, seed: res.seed }, res,
+      images: (res.images || []).map((b64) => "data:image/png;base64," + b64),
+    };
+    state.history.unshift(entry);
+    if (state.history.length > 40) state.history.pop();
+    if ($("seedRandom").checked) $("seed").value = res.seed;
+    showEntry(entry);
+    renderHistory();
+    refreshMetrics();
+  }
+
+  async function runJob(rid, params, submit) {
+    setBusy(true, rid);
+    try {
+      let res = null;
+      if (submit) {
+        localStorage.setItem(PENDING_KEY, JSON.stringify({ rid, params: stripImage(params) }));
+        const resp = await api("/v1/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...params, request_id: rid, response_format: "b64_json", async: true }),
+        });
+        if (resp && resp.images) res = resp;  // 旧版后端忽略 async，直接同步返回结果
+      }
+      if (!res) res = await waitForResult(rid);
+      finishEntry(params, res);
+    } catch (e) {
+      const hint = e.status === 429 ? "\n（请求队列已满，请稍后重试）"
+                 : e.status === 502 ? "\n（检查推理后端是否已启动）"
+                 : e.status === 404 ? "\n（任务已过期或后端已重启）" : "";
+      toast("生成失败：" + e.message + hint);
+    } finally {
+      localStorage.removeItem(PENDING_KEY);
+      setBusy(false);
+    }
+  }
+
+  async function generate() {
+    if (state.busy) return;
+    const p = collectParams();
+    if (!p.prompt) { toast("请先输入 Prompt"); $("prompt").focus(); return; }
+    $("width").value = p.width; $("height").value = p.height; syncSizeChips();
+    saveParams();
+    await runJob(newRequestId(), p, true);
+  }
+
+  function resumePending() {
+    let pending = null;
+    try { pending = JSON.parse(localStorage.getItem(PENDING_KEY) || "null"); } catch (_) {}
+    if (pending?.rid) {
+      toast("检测到未完成的任务，正在继续等待结果…", "info");
+      runJob(pending.rid, pending.params || {}, false);
+    }
+  }
+
+  function showEntry(entry) {
+    state.selected = entry.id;
+    const grid = $("resultGrid");
+    grid.innerHTML = "";
+    const n = entry.images.length;
+    const cols = n === 1 ? 1 : 2, rows = Math.ceil(n / cols);
+    grid.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+    grid.style.gridTemplateRows = `repeat(${rows}, minmax(0, 1fr))`;
+    entry.images.forEach((src, i) => {
+      const img = new Image();
+      img.src = src; img.alt = entry.params.prompt;
+      img.title = "点击放大";
+      img.onclick = () => { $("lightboxImg").src = src; $("lightbox").classList.add("show"); };
+      grid.appendChild(img);
+    });
+    renderTiming(entry);
+    [...$("history").querySelectorAll("img")].forEach((im) =>
+      im.classList.toggle("sel", im.dataset.id === entry.id));
+  }
+
+  function renderTiming(entry) {
+    const r = entry.res, t = r.timing || {};
+    $("timingBox").classList.remove("hidden");
+    const bar = $("resultBar");
+    bar.innerHTML = "";
+    const add = (k, v, cls = "") => {
+      const s = document.createElement("span"); s.className = "stat " + cls;
+      s.innerHTML = `${k}<b></b>`; s.querySelector("b").textContent = v; bar.appendChild(s);
+    };
+    add("总耗时", fmtMs(t.total_ms));
+    add("ms/step", t.ms_per_fwd ? t.ms_per_fwd.toFixed(1) : "–");
+    add("尺寸", `${r.width}×${r.height}`);
+    add("步数", r.steps);
+    add("Seed", r.seed);
+    add("Prompt 缓存", r.cache_hit ? "命中" : "未命中", r.cache_hit ? "hit" : "");
+    if (r.meta?.mode === "img2img") add("图生图", `strength ${(+r.meta.strength).toFixed(2)} · ${r.meta.effective_steps} 步`);
+    if (t.peak_gib) add("峰值显存", t.peak_gib.toFixed(2) + " GiB");
+
+    const mkBtn = (txt, fn) => { const b = document.createElement("button"); b.className = "btn"; b.textContent = txt; b.onclick = fn; bar.appendChild(b); };
+    mkBtn("⬇ 下载", () => entry.images.forEach((src, i) => {
+      const a = document.createElement("a");
+      a.href = src; a.download = `volta_${r.width}x${r.height}_s${r.seed}_${r.request_id}${entry.images.length > 1 ? "_" + i : ""}.png`;
+      a.click();
+    }));
+    mkBtn("↺ 复用参数", () => { applyParams(entry.params); toast("已载入该次生成的参数", "info"); });
+    mkBtn("🖼 作为参考图", () => { setReference(entry.images[0], `结果 ${r.request_id}`); toast("已设为参考图，可继续迭代", "info"); });
+    mkBtn("📋 复制 curl", () => {
+      const body = JSON.stringify({ ...entry.params, ...(entry.params.image ? { image: "<BASE64_IMAGE>" } : {}),
+                                    response_format: "png" });
+      const cmd = `curl -s ${location.origin}/v1/generate -H 'Content-Type: application/json' -d '${body.replace(/'/g, "'\\''")}' -o out.png`;
+      navigator.clipboard?.writeText(cmd).then(() => toast("curl 命令已复制", "info"), () => toast(cmd, "info"));
+    });
+
+    // 阶段耗时条
+    const parts = [["Text Encoder", t.te_ms, "#b48cff"], ["去噪", t.denoise_ms, "#4cc2ff"],
+                   ["VAE 解码", t.vae_ms, "#76b900"], ["排队", r.queue_wait_ms, "#f2c94c"]];
+    const sum = parts.reduce((a, [, v]) => a + (v || 0), 0) || 1;
+    $("stagesBar").innerHTML = ""; $("stagesLegend").innerHTML = "";
+    for (const [name, v, color] of parts) {
+      const seg = document.createElement("div");
+      seg.style.width = ((v || 0) / sum * 100) + "%"; seg.style.background = color;
+      seg.title = `${name}: ${fmtMs(v)}`;
+      $("stagesBar").appendChild(seg);
+      const lg = document.createElement("span");
+      lg.innerHTML = `<i style="background:${color}"></i>${name} `;
+      lg.append(fmtMs(v || 0));
+      $("stagesLegend").appendChild(lg);
+    }
+    // 逐步耗时
+    const steps = t.per_step_ms || [];
+    const max = Math.max(...steps, 1);
+    $("stepsChart").innerHTML = "";
+    steps.forEach((v, i) => {
+      const d = document.createElement("div");
+      d.style.height = (v / max * 100) + "%"; d.title = `step ${i + 1}: ${v.toFixed(1)} ms`;
+      $("stepsChart").appendChild(d);
+    });
+    $("stepsChart").style.display = steps.length ? "flex" : "none";
+    $("stepsChart").classList.toggle("dense", steps.length > 60);
+  }
+
+  function renderHistory() {
+    const h = $("history");
+    h.innerHTML = "";
+    if (!state.history.length) {
+      h.innerHTML = '<span style="color:var(--muted);font-size:12px">暂无记录</span>'; return;
+    }
+    for (const e of state.history) {
+      const img = new Image();
+      img.src = e.images[0]; img.dataset.id = e.id;
+      img.title = `${e.params.prompt}\nseed=${e.res.seed} · ${e.res.width}×${e.res.height} · ${fmtMs(e.res.timing?.total_ms)}`;
+      if (e.id === state.selected) img.classList.add("sel");
+      img.onclick = () => showEntry(e);
+      h.appendChild(img);
+    }
+  }
+
+  // ---------- 系统状态轮询 ----------
+  async function refreshHealth() {
+    try {
+      const h = await api("/v1/health");
+      $("statusDot").className = "dot ok";
+      $("statusText").textContent = `就绪 · up ${Math.round(h.uptime_s)}s`;
+      $("modelPill").textContent = "model: " + h.model;
+      $("presetPill").textContent = "preset: " + h.preset;
+    } catch (e) {
+      $("statusDot").className = "dot bad";
+      $("statusText").textContent = e.status === 503 ? "模型未加载" : "后端不可达";
+    }
+  }
+  async function refreshHardware() {
+    try {
+      const hw = await api("/v1/hardware");
+      const sess = hw.session || {}, cfg = sess.config || {};
+      const capText = typeof hw.capability === "string" ? hw.capability : "";
+      const tc = (capText.match(/tensor core\s*:\s*(.+)/) || [])[1];
+      const torchV = (capText.match(/torch ([^\s,)]+)/) || [])[1];
+      const mem = (capText.match(/([\d.]+) GiB/) || [])[1];
+      kv($("hwKv"), [
+        ["GPU", sess.device],
+        ["SM", sess.sm != null ? "sm_" + sess.sm : null],
+        ["显存", mem ? mem + " GiB" : null],
+        ["Tensor Core", tc],
+        ["PyTorch", torchV],
+        ["Preset", cfg.preset ? `${cfg.preset}${cfg.source ? "（" + cfg.source + "）" : ""}` : null],
+        ["权重 / VAE dtype", cfg.model_dtype ? `${cfg.model_dtype} / ${cfg.decoder_dtype ?? "–"}` : null],
+      ]);
+      const tags = $("passTags"); tags.innerHTML = "";
+      for (const p of sess.passes || []) {
+        const s = document.createElement("span");
+        s.className = "tag" + (p.applied ? "" : " off");
+        s.textContent = p.pass_name + (p.modules ? ` ×${p.modules}` : "");
+        s.title = [p.reason, ...(p.notes || [])].filter(Boolean).join("\n");
+        tags.appendChild(s);
+      }
+    } catch (_) { /* 静默 */ }
+  }
+  async function refreshMetrics() {
+    try {
+      const m = await api("/v1/metrics");
+      const lat = m.latency || {}, pc = m.prompt_cache || {}, sch = m.scheduler || {};
+      const pairs = [
+        ["请求 成功/总数", `${m.requests_succeeded ?? "–"} / ${m.requests_total ?? "–"}`],
+        ["已生成图片", m.images_generated],
+        ["延迟 p50", fmtMs(lat.p50_ms)], ["延迟 p95", fmtMs(lat.p95_ms)],
+        ["吞吐", lat.throughput_img_per_s != null ? lat.throughput_img_per_s + " img/s" : null],
+        ["缓存命中率", pc.hit_rate != null ? (pc.hit_rate * 100).toFixed(1) + "%" : null],
+        ["缓存条目", pc.size != null ? `${pc.size} / ${pc.max_size ?? "–"}` : null],
+        ["执行中 / 排队", sch.active != null ? `${sch.active} / ${sch.queued} (max ${sch.max_queue_size})` : null],
+      ];
+      if (m.cuda_memory_gib) pairs.push(["显存 alloc/resv", `${m.cuda_memory_gib.allocated} / ${m.cuda_memory_gib.reserved} GiB`]);
+      kv($("metricsKv"), pairs);
+      $("metricsAge").textContent = new Date().toLocaleTimeString();
+    } catch (_) { /* 静默 */ }
+  }
+
+  // ---------- 初始化 ----------
+  function init() {
+    buildChips($("examples"), EXAMPLES, (txt) => { $("prompt").value = txt; $("prompt").focus(); },
+               (t) => t.split(",")[0].slice(0, 26) + (t.length > 26 ? "…" : ""));
+    buildChips($("sizeChips"), SIZES, ([, w, h]) => { $("width").value = w; $("height").value = h; syncSizeChips(); },
+               ([n, w, h]) => `${n} ${w}×${h}`);
+    buildChips($("stepChips"), STEP_PRESETS, (n) => { $("steps").value = n; syncLabels(); }, (n) => `${n} 步`);
+    $("stepsNum").addEventListener("change", () => { $("steps").value = clampSteps($("stepsNum").value); syncLabels(); });
+    $("stepsNum").addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.blur(); });
+    buildChips($("numChips"), NUMS, (n) => { state.num = n; syncNumChips(); }, (n) => `${n} 张`);
+
+    try { applyParams(JSON.parse(localStorage.getItem(LS_KEY) || "null")); } catch (_) {}
+    if (!$("prompt").value) $("prompt").value = EXAMPLES[0];
+    syncLabels();
+
+    ["steps", "cfg", "cfgAuto", "seedRandom"].forEach((id) => $(id).addEventListener("input", syncLabels));
+    ["width", "height"].forEach((id) => {
+      $(id).addEventListener("input", syncSizeChips);
+      $(id).addEventListener("change", () => { $(id).value = snapSize($(id).value); syncSizeChips(); });
+    });
+    $("diceBtn").onclick = () => { $("seed").value = Math.floor(Math.random() * 2147483647); $("seedRandom").checked = false; syncLabels(); };
+    $("genBtn").onclick = generate;
+    $("clearBtn").onclick = () => { state.history = []; renderHistory(); };
+    $("lightbox").onclick = () => $("lightbox").classList.remove("show");
+    const zone = $("refZone");
+    zone.addEventListener("click", (e) => {
+      if (e.target === $("refThumb")) { $("lightboxImg").src = state.ref.dataUrl; $("lightbox").classList.add("show"); return; }
+      if (!state.ref) $("refFile").click();
+    });
+    zone.addEventListener("keydown", (e) => { if ((e.key === "Enter" || e.key === " ") && !state.ref) { e.preventDefault(); $("refFile").click(); } });
+    $("refFile").addEventListener("change", (e) => { setReferenceFile(e.target.files[0]); e.target.value = ""; });
+    $("refClear").addEventListener("click", (e) => { e.stopPropagation(); clearReference(); });
+    ["dragenter", "dragover"].forEach((t) => zone.addEventListener(t, (e) => { e.preventDefault(); zone.classList.add("drag"); }));
+    ["dragleave", "drop"].forEach((t) => zone.addEventListener(t, (e) => { e.preventDefault(); zone.classList.remove("drag"); }));
+    zone.addEventListener("drop", (e) => {
+      const f = e.dataTransfer.files[0];
+      if (f) return setReferenceFile(f);
+      const url = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain");
+      if (url && /^(data:image|blob:|https?:)/.test(url)) setReference(url, "拖入的图片");  // 例如从历史缩略图拖入
+    });
+    document.addEventListener("paste", (e) => {
+      const item = [...(e.clipboardData?.items || [])].find((it) => it.type.startsWith("image/"));
+      if (item) { e.preventDefault(); setReferenceFile(item.getAsFile()); toast("已粘贴为参考图", "info"); }
+    });
+    $("strength").addEventListener("input", syncStrength);
+    $("steps").addEventListener("input", () => state.ref && syncStrength());
+    $("stepsNum").addEventListener("change", () => state.ref && syncStrength());
+
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); generate(); }
+      if (e.key === "Escape") $("lightbox").classList.remove("show");
+    });
+
+    fetch("/ui/config").then((r) => r.json()).then((c) => {
+      $("modePill").textContent = c.mode === "demo" ? "mode: demo（模拟图像）" : "mode: remote";
+      $("modePill").title = "推理后端：" + c.backend;
+    }).catch(() => {});
+    refreshHealth(); refreshHardware(); refreshMetrics();
+    resumePending();
+    setInterval(refreshHealth, 5000);
+    setInterval(refreshMetrics, 5000);
+  }
+  init();
+})();
+</script>
+</body>
+</html>

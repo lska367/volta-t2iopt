@@ -16,6 +16,7 @@ from .base import GenerationConditions, ModelAdapter
 class GenericAdapter(ModelAdapter):
     name: ClassVar[str] = "generic"
     native_dtype: ClassVar[torch.dtype] = torch.bfloat16
+    supports_reference_image: ClassVar[bool] = True   # 透传给 pipeline；不支持时 run_img2img 报错
 
     def load(self, *, path: Any = None, model_dtype: torch.dtype = torch.bfloat16,
              decoder_dtype: torch.dtype | None = None, device: str = "cuda",
@@ -53,6 +54,33 @@ class GenericAdapter(ModelAdapter):
         kwargs: dict[str, Any] = dict(
             height=h, width=w, num_inference_steps=steps,
             generator=torch.Generator(dev).manual_seed(seed),
+            output_type=output_type, callback_on_step_end=callback, return_dict=False,
+        )
+        if guidance_scale is not None:
+            kwargs["guidance_scale"] = float(guidance_scale)
+        if num_images > 1:
+            kwargs["num_images_per_prompt"] = int(num_images)
+        if conditions.tensors:
+            kwargs["prompt_embeds"] = conditions.tensors[0].to(dev)
+        for k, v in conditions.extras.items():
+            if torch.is_tensor(v):
+                kwargs[k] = v.to(dev)
+        out = pipe(**kwargs)
+        images = out[0] if isinstance(out, (tuple, list)) else out
+        return list(images) if isinstance(images, (list, tuple)) else [images]
+
+    def run_img2img(self, pipe, conditions: GenerationConditions, *, image: Any, strength: float,
+                    steps: int, width: int, height: int, seed: int = 0, output_type: str = "pil",
+                    callback=None, guidance_scale: float | None = None, num_images: int = 1) -> list:
+        import inspect
+
+        params = inspect.signature(pipe.__call__).parameters
+        if "image" not in params and not any(p.kind is p.VAR_KEYWORD for p in params.values()):
+            raise NotImplementedError(f"{type(pipe).__name__} 不接受 image 参数，无法使用参考图")
+        dev = self.pipe_device(pipe)
+        kwargs: dict[str, Any] = dict(
+            image=image, strength=float(strength), height=int(height), width=int(width),
+            num_inference_steps=steps, generator=torch.Generator(dev).manual_seed(seed),
             output_type=output_type, callback_on_step_end=callback, return_dict=False,
         )
         if guidance_scale is not None:

@@ -6,7 +6,10 @@
    - `GET  /v1/models`                      当前模型 + 支持的适配器与预设
    - `GET  /v1/hardware`                    GPU 能力探针与已启用 Pass 摘要
    - `GET  /v1/metrics`                     延迟 / 吞吐 / 缓存命中率 / 队列 / 显存指标
+   - `GET  /v1/progress[/<request_id>]`     请求实时进度（排队位置 / 去噪第 i 步 / 解码 / ETA）
    - `POST /v1/generate`                    富参数文生图（支持 b64_json 与原生 image/png 返回）
+                                            传 `"async": true` 时立即返回 202 + request_id（适合长任务）
+   - `GET  /v1/result/<request_id>`         拉取异步任务结果：未完成 202 + 进度，完成 200 + 图像
    - `POST /v1/models/switch`               运行时热切换模型与预设
 2. OpenAI Images API 兼容接口：
    - `POST /v1/images/generations`          兼容 `size="1024x1024"`, `n`, `response_format="b64_json"`
@@ -39,7 +42,7 @@ class T2IServer:
     """封装 `VoltaT2IEngine` 的多线程 HTTP 推理服务器。"""
 
     def __init__(self, engine: VoltaT2IEngine, *, host: str = "0.0.0.0", port: int = 8000,
-                 max_body_bytes: int = 2 * 1024 * 1024, log_requests: bool = True) -> None:
+                 max_body_bytes: int = 32 * 1024 * 1024, log_requests: bool = True) -> None:
         self.engine = engine
         self.host = host
         self.port = int(port)
@@ -47,6 +50,25 @@ class T2IServer:
         self.log_requests = log_requests
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        # 异步任务表：request_id -> (Future, 完成时刻)；结果保留 job_ttl_s 秒供客户端拉取
+        self.job_ttl_s = 1800.0
+        self._jobs: dict[str, list[Any]] = {}
+        self._jobs_lock = threading.Lock()
+
+    def _put_job(self, request_id: str, fut: Any) -> None:
+        now = time.time()
+        with self._jobs_lock:
+            for rid in [r for r, (f, t) in self._jobs.items()
+                        if f.done() and t is not None and now - t > self.job_ttl_s]:
+                del self._jobs[rid]
+            entry: list[Any] = [fut, None]
+            self._jobs[request_id] = entry
+        fut.add_done_callback(lambda _f: entry.__setitem__(1, time.time()))
+
+    def _get_job(self, request_id: str) -> Any:
+        with self._jobs_lock:
+            entry = self._jobs.get(request_id)
+        return entry[0] if entry else None
 
     @property
     def bound_port(self) -> int:
@@ -165,6 +187,24 @@ class T2IServer:
                     self._send_json(HTTPStatus.OK, eng.metrics(include_gpu_telemetry=telemetry))
                     return
 
+                if route == "/v1/progress":
+                    self._send_json(HTTPStatus.OK, {"object": "list", "data": eng.progress.active()})
+                    return
+
+                if route.startswith("/v1/result/"):
+                    self._handle_result(eng, route[len("/v1/result/"):])
+                    return
+
+                if route.startswith("/v1/progress/"):
+                    rid = route[len("/v1/progress/"):]
+                    state = eng.get_progress(rid)
+                    if state is None:
+                        self._send_error_json(HTTPStatus.NOT_FOUND, f"未知或已过期的 request_id：{rid}",
+                                              "not_found")
+                    else:
+                        self._send_json(HTTPStatus.OK, state)
+                    return
+
                 self._send_error_json(HTTPStatus.NOT_FOUND, f"未知路由：{route}", "not_found")
 
             def do_POST(self) -> None:
@@ -208,6 +248,17 @@ class T2IServer:
                 req_data = dict(body)
                 req_data["output_type"] = "png_bytes" if resp_fmt == "png" else "base64"
                 req = GenerationRequest.from_dict(req_data)
+                if body.get("async"):
+                    if server_ref._get_job(req.request_id) is not None:
+                        raise RequestValidationError(f"request_id 已存在：{req.request_id}")
+                    req.output_type = "base64"
+                    server_ref._put_job(req.request_id, eng.submit(req))
+                    self._send_json(HTTPStatus.ACCEPTED, {
+                        "request_id": req.request_id, "status": "queued",
+                        "result_url": f"/v1/result/{req.request_id}",
+                        "progress_url": f"/v1/progress/{req.request_id}",
+                    })
+                    return
                 resp = eng.generate(req)
 
                 if resp_fmt == "png":
@@ -221,6 +272,25 @@ class T2IServer:
                     return
 
                 self._send_json(HTTPStatus.OK, resp.to_dict(include_images=True))
+
+            def _handle_result(self, eng: VoltaT2IEngine, rid: str) -> None:
+                fut = server_ref._get_job(rid)
+                if fut is None:
+                    self._send_error_json(HTTPStatus.NOT_FOUND, f"未知或已过期的异步任务：{rid}", "not_found")
+                    return
+                if not fut.done():
+                    self._send_json(HTTPStatus.ACCEPTED, {
+                        "request_id": rid, "status": "running", "progress": eng.get_progress(rid),
+                    })
+                    return
+                exc = fut.exception()
+                if exc is None:
+                    self._send_json(HTTPStatus.OK, fut.result().to_dict(include_images=True))
+                elif isinstance(exc, RequestValidationError):
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc), "invalid_request_error")
+                else:
+                    self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                          f"{type(exc).__name__}: {exc}", "internal_error")
 
             def _handle_openai_images(self, eng: VoltaT2IEngine, body: dict[str, Any]) -> None:
                 resp_fmt = str(body.get("response_format", "b64_json")).lower()

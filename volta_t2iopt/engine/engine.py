@@ -34,13 +34,17 @@ from ..runtime.env import gpu_snapshot
 from ..runtime.timing import StageTiming, StepRecorder, spans_ms, timed_decode
 from ..session import OptimizationSession, optimize
 from .cache import PromptEmbedCache
+from .progress import ProgressTracker, progress_callback, track_decode
 from .scheduler import InferenceScheduler
 from .types import (
     EngineConfig,
     EngineNotLoadedError,
     GenerationRequest,
     GenerationResponse,
+    RequestValidationError,
+    effective_img2img_steps,
     encode_image_base64,
+    fit_reference,
     image_to_png_bytes,
 )
 
@@ -73,6 +77,7 @@ class VoltaT2IEngine:
         self._requests_failed: int = 0
         self._prompt_cache = PromptEmbedCache(max_size=self.config.prompt_cache_size)
         self._scheduler = InferenceScheduler(max_queue_size=self.config.max_queue_size)
+        self.progress = ProgressTracker()
 
     # --- 构造与生命周期 ---
     @classmethod
@@ -214,8 +219,29 @@ class VoltaT2IEngine:
         self._require_loaded()
         req = _normalize_request(request, kwargs)
         assert self.adapter is not None
-        req.validate(default_size=self.adapter.default_size, default_steps=self.adapter.default_steps)
-        return self._scheduler.submit(lambda wait_ms: self._execute(req, wait_ms, record_metrics=True))
+        w, h, steps = req.validate(default_size=self.adapter.default_size,
+                                   default_steps=self.adapter.default_steps)
+        if req.has_reference:
+            self._check_reference_request(w, h)
+            steps = effective_img2img_steps(steps, req.effective_strength())
+        self.progress.register(req.request_id, steps)
+        try:
+            return self._scheduler.submit(lambda wait_ms: self._execute(req, wait_ms, record_metrics=True))
+        except Exception as exc:
+            self.progress.set_stage(req.request_id, "error", f"{type(exc).__name__}: {exc}")
+            raise
+
+    def _check_reference_request(self, width: int, height: int) -> None:
+        assert self.adapter is not None
+        if not self.adapter.supports_reference_image:
+            raise RequestValidationError(f"当前模型 {self.adapter.name} 不支持参考图（图生图）")
+        m = self.adapter.size_multiple
+        if width % m or height % m:
+            raise RequestValidationError(f"参考图模式下 width/height 必须为 {m} 的倍数：{width}x{height}")
+
+    def get_progress(self, request_id: str) -> dict[str, Any] | None:
+        """查询请求的实时进度（排队/编码/去噪第 i 步/解码/完成），未知 ID 返回 None。"""
+        return self.progress.get(request_id)
 
     def generate(self, request: GenerationRequest | str, *, timeout: float | None = None,
                  **kwargs: Any) -> GenerationResponse:
@@ -298,28 +324,53 @@ class VoltaT2IEngine:
         seed = req.seed if req.seed is not None else random.randint(0, 2**31 - 1)
         pipe_output_type = "latent" if req.output_type == "latent" else "pil"
 
+        rid = req.request_id
         try:
+            self.progress.set_stage(rid, "encoding")
             conditions, cache_hit, te_ms = self._encode_conditions(req.prompt, req.negative_prompt)
+            self.progress.set_stage(rid, "denoising")
 
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
             recorder = StepRecorder()
-            with torch.inference_mode(), timed_decode(self.pipe) as decode_spans:
+            with torch.inference_mode(), timed_decode(self.pipe) as decode_spans, \
+                    track_decode(self.pipe, self.progress, rid):
                 recorder.start()
                 t_start = time.perf_counter()
-                raw_images = self.adapter.run(
-                    self.pipe,
-                    conditions,
-                    size=max(width, height),
-                    width=width,
-                    height=height,
-                    steps=steps,
-                    seed=seed,
-                    guidance_scale=req.guidance_scale,
-                    num_images=req.num_images,
-                    output_type=pipe_output_type,
-                    callback=recorder,
-                )
+                step_cb = progress_callback(recorder, self.progress, rid)
+                if req.has_reference:
+                    self._check_reference_request(width, height)
+                    try:
+                        raw_images = self.adapter.run_img2img(
+                            self.pipe,
+                            conditions,
+                            image=fit_reference(req.reference_pil(), width, height),
+                            strength=req.effective_strength(),
+                            steps=steps,
+                            width=width,
+                            height=height,
+                            seed=seed,
+                            guidance_scale=req.guidance_scale,
+                            num_images=req.num_images,
+                            output_type=pipe_output_type,
+                            callback=step_cb,
+                        )
+                    except NotImplementedError as exc:
+                        raise RequestValidationError(str(exc)) from exc
+                else:
+                    raw_images = self.adapter.run(
+                        self.pipe,
+                        conditions,
+                        size=max(width, height),
+                        width=width,
+                        height=height,
+                        steps=steps,
+                        seed=seed,
+                        guidance_scale=req.guidance_scale,
+                        num_images=req.num_images,
+                        output_type=pipe_output_type,
+                        callback=step_cb,
+                    )
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                 wall_ms = (time.perf_counter() - t_start) * 1e3
@@ -365,6 +416,10 @@ class VoltaT2IEngine:
                     preset=self.session.config.preset if self.session else self.config.preset,
                     passes_applied=[r.pass_name for r in (self.session.reports if self.session else [])
                                     if r.applied],
+                    mode="img2img" if req.has_reference else "txt2img",
+                    **(dict(strength=req.effective_strength(),
+                            effective_steps=effective_img2img_steps(steps, req.effective_strength()))
+                       if req.has_reference else {}),
                 ),
             )
             if record_metrics:
@@ -374,8 +429,10 @@ class VoltaT2IEngine:
                     self._latencies_ms.append(timing.total_ms)
                     if len(self._latencies_ms) > 1000:
                         self._latencies_ms = self._latencies_ms[-1000:]
+            self.progress.set_stage(rid, "done")
             return resp
-        except Exception:
+        except Exception as exc:
+            self.progress.set_stage(rid, "error", f"{type(exc).__name__}: {exc}")
             if record_metrics:
                 with self._metrics_lock:
                     self._requests_total += 1

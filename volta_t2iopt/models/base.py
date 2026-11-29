@@ -58,6 +58,8 @@ class ModelAdapter(ABC):
     default_steps: ClassVar[int] = 9
     default_guidance: ClassVar[float] = 0.0
     cache_spec: ClassVar[WeightCacheSpec | None] = None
+    supports_reference_image: ClassVar[bool] = False   # 是否支持参考图（图生图）
+    size_multiple: ClassVar[int] = 8                    # width/height 需要对齐的倍数
 
     # --- 加载 ---
     @abstractmethod
@@ -89,6 +91,12 @@ class ModelAdapter(ABC):
 
         `width`/`height` 缺省时回退到 `size`；`guidance_scale` 缺省时回退到 `default_guidance`。
         """
+
+    def run_img2img(self, pipe, conditions: GenerationConditions, *, image: Any, strength: float,
+                    steps: int, width: int, height: int, seed: int = 0, output_type: str = "pil",
+                    callback=None, guidance_scale: float | None = None, num_images: int = 1) -> list:
+        """以参考图为起点生成（图生图）。`image` 已缩放裁剪到 width×height 的 RGB PIL.Image。"""
+        raise NotImplementedError(f"{self.name} 暂不支持参考图（图生图）")
 
     # --- 展示 ---
     def default_path(self, root=None) -> Any:

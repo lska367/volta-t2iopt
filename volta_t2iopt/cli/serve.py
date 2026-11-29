@@ -72,7 +72,9 @@ def run(args: argparse.Namespace) -> int:
     print("  GET  /v1/models             - 模型与预设列表", flush=True)
     print("  GET  /v1/hardware           - Volta 硬件探针与 Pass 状态", flush=True)
     print("  GET  /v1/metrics            - 延迟/吞吐/缓存/显存指标", flush=True)
+    print("  GET  /v1/progress/<id>      - 请求实时进度（去噪步数/阶段/ETA）", flush=True)
     print("  POST /v1/generate           - 原生 T2I 生成（b64_json / png）", flush=True)
+    print("  GET  /v1/result/<id>        - 异步任务结果（generate 传 async=true）", flush=True)
     print("  POST /v1/images/generations - OpenAI Images API 兼容端点", flush=True)
     try:
         server.serve_forever()

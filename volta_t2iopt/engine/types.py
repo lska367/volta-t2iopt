@@ -108,6 +108,25 @@ class GenerationRequest:
     num_images: int = 1
     output_type: OutputType = "pil"
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    # 参考图（图生图）：base64 或 data URL；strength ∈ (0, 1]，越大越偏离参考图
+    image: str | None = field(default=None, repr=False)
+    strength: float | None = None
+
+    @property
+    def has_reference(self) -> bool:
+        return bool(self.image)
+
+    def reference_pil(self) -> Any:
+        """解码参考图为 RGB PIL.Image（结果缓存在实例上，避免重复解码）。"""
+        cached = self.__dict__.get("_ref_pil")
+        if cached is not None:
+            return cached
+        img = decode_reference_image(self.image or "")
+        self.__dict__["_ref_pil"] = img
+        return img
+
+    def effective_strength(self, default: float = 0.6) -> float:
+        return float(self.strength) if self.strength is not None else default
 
     def validate(self, *, default_size: int = 1024, default_steps: int = 9) -> tuple[int, int, int]:
         if not isinstance(self.prompt, str) or not self.prompt.strip():
@@ -127,6 +146,16 @@ class GenerationRequest:
             raise RequestValidationError(f"不支持的 output_type：{self.output_type!r}")
         if self.guidance_scale is not None and self.guidance_scale < 0:
             raise RequestValidationError(f"guidance_scale 不能为负：{self.guidance_scale}")
+        if self.has_reference:
+            st = self.effective_strength()
+            if not 0.0 < st <= 1.0:
+                raise RequestValidationError(f"strength 必须在 (0, 1] 之间：{st}")
+            if effective_img2img_steps(s, st) < 1:
+                raise RequestValidationError(
+                    f"steps × strength 过小（{s} × {st}），实际去噪步数为 0，请增大 steps 或 strength")
+            self.reference_pil()  # 尽早暴露非法图片
+        elif self.strength is not None:
+            raise RequestValidationError("传了 strength 但没有参考图 image")
         return w, h, s
 
     @classmethod
@@ -161,6 +190,8 @@ class GenerationRequest:
             num_images=int(data.get("num_images", data.get("n", 1))),
             output_type=data.get("output_type", "pil"),
             request_id=str(data.get("request_id") or uuid.uuid4().hex[:12]),
+            image=data.get("image") or None,
+            strength=float(data["strength"]) if data.get("strength") is not None else None,
         )
 
 
@@ -222,6 +253,53 @@ class GenerationResponse:
         if include_images:
             payload["images"] = [encode_image_base64(img, self.output_type) for img in self.images]
         return payload
+
+
+MAX_REFERENCE_PIXELS = 4096 * 4096
+
+
+def effective_img2img_steps(steps: int, strength: float) -> int:
+    """与 diffusers img2img `get_timesteps` 一致：实际执行的去噪步数。"""
+    init_timestep = min(steps * strength, steps)
+    t_start = int(max(steps - init_timestep, 0))
+    return steps - t_start
+
+
+def decode_reference_image(data: str) -> Any:
+    """解析 base64 / data URL 参考图为 RGB PIL.Image。"""
+    from PIL import Image, UnidentifiedImageError
+
+    if not isinstance(data, str) or not data:
+        raise RequestValidationError("image 必须是 base64 字符串或 data URL")
+    raw = data.split(",", 1)[1] if data.startswith("data:") else data
+    try:
+        blob = base64.b64decode(raw, validate=False)
+    except (ValueError, TypeError) as exc:
+        raise RequestValidationError(f"image base64 解码失败：{exc}") from exc
+    try:
+        img = Image.open(io.BytesIO(blob))
+        if img.width * img.height > MAX_REFERENCE_PIXELS:
+            raise RequestValidationError(f"参考图过大：{img.width}x{img.height}")
+        img.load()
+    except (UnidentifiedImageError, OSError) as exc:
+        raise RequestValidationError("无法识别的参考图格式（支持 PNG / JPEG / WebP 等）") from exc
+    if img.mode in ("RGBA", "LA", "P"):
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        rgba = img.convert("RGBA")
+        bg.paste(rgba, mask=rgba.split()[-1])
+        return bg
+    return img.convert("RGB")
+
+
+def fit_reference(img: Any, width: int, height: int) -> Any:
+    """等比缩放 + 居中裁剪到目标尺寸（不拉伸变形）。"""
+    from PIL import Image
+
+    scale = max(width / img.width, height / img.height)
+    nw, nh = max(width, round(img.width * scale)), max(height, round(img.height * scale))
+    img = img.resize((nw, nh), Image.LANCZOS)
+    left, top = (nw - width) // 2, (nh - height) // 2
+    return img.crop((left, top, left + width, top + height))
 
 
 def image_to_png_bytes(img: Any, output_type: str = "pil") -> bytes:
