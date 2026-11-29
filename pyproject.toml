@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "volta-t2iopt"
-version = "0.1.0"
-description = "Precision-porting toolkit: run bf16-native text-to-image diffusion models on pre-Ampere GPUs (Volta/Turing) with fp16 tensor cores"
+version = "0.2.0"
+description = "Volta-optimized text-to-image (T2I) inference engine: run bf16-native diffusion models on pre-Ampere GPUs (Volta/Turing) with fp16 tensor cores, LRU prompt caching, bounded scheduling, and OpenAI-compatible HTTP serving"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

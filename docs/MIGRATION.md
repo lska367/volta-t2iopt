@@ -19,12 +19,13 @@
 | `python t2i/build_cache.py` | `volta-t2iopt cache all` |
 | `python t2i/bench_zimage.py --dtype fp16 --size 1024` | `volta-t2iopt bench --preset noop --path <fp16 权重>` |
 | `python t2i/sweep_zimage.py --dtype bf16 --sizes 1024 768 --steps 9` | `volta-t2iopt bench --compare noop v100_sm70 --sizes 768 1024 --steps 9` |
+| —（新增能力：多步数长周期对比） | `volta-t2iopt bench --compare noop v100_sm70 --size 1024 --steps-list 9 36 72 144 200 --skip-existing --markdown`（或 `./scripts/bench_steps.sh`） |
 | `python t2i/sweep_sdxl.py` | `volta-t2iopt bench --model sdxl-turbo` |
 | `python t2i/validate.py --mode hybrid --size 1024 --steps 9 --tag opt` | `volta-t2iopt validate --preset v100_sm70 --size 1024 --steps 9 --tag opt` |
 | `python t2i/validate.py --compare A B` | `volta-t2iopt validate ... --baseline A`（门限逻辑收口至 `validate/gate.py`） |
 | `python t2i/profile_zimage.py --hybrid` | `volta-t2iopt profile --preset v100_sm70 --size 1024` |
 | `python t2i/profile_suite.py --variant final --size 1024` | `volta-t2iopt profile --preset v100_sm70 --size 1024` |
-| `python t2i/profile_suite.py --report` | `volta-t2iopt report --what profile` |
+| `python t2i/profile_suite.py --report` | `volta-t2iopt report --what profile`（端到端多步数汇总：`volta-t2iopt report --by-steps --markdown`） |
 | `python t2i/analyze_trace.py results/trace_1024.json --top 25` | `volta-t2iopt report --what trace --dir results` |
 | `python t2i/microbench_gemm.py` | `volta-t2iopt microbench gemm` |
 | `python t2i/check_prescale.py` | `volta-t2iopt microbench prescale` |

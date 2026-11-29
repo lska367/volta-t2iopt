@@ -154,7 +154,7 @@ class StepRecorder:
 def timed_decode(pipe) -> Iterator[list[tuple[Mark, Mark]]]:
     """包住 `pipe.vae.decode`，每次调用记一对 event。"""
     vae = getattr(pipe, "vae", None)
-    if vae is None:
+    if vae is None or not hasattr(vae, "decode"):
         yield []
         return
     orig = vae.decode

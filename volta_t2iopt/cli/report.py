@@ -10,7 +10,8 @@ from pathlib import Path
 
 from ..analysis.report import (bench_table, compare_markdown_table, compare_table,
                                filter_kind, latency_value, load_jsons, measurement_count,
-                               render_markdown_table, suite_table)
+                               render_markdown_table, steps_compare_markdown_table,
+                               steps_compare_table, suite_table)
 from ..analysis.trace import analyze_trace, format_kernel_stats
 from ..paths import results_root
 
@@ -21,6 +22,8 @@ def add_parser(sub, name: str = "report") -> None:
     p.add_argument("--what", choices=["auto", "bench", "profile", "trace"], default="auto")
     p.add_argument("--compare", action="store_true",
                    help="按 (分辨率, 步数) 分组打印 A/B 加速表")
+    p.add_argument("--by-steps", action="store_true",
+                   help="按 (model, size) 分组，输出多步数对比表（如 9/36/72/144/200 step）")
     p.add_argument("--baseline-preset", default=None, help="--compare 的基准档（默认该组第一行）")
     p.add_argument("--markdown", action="store_true")
     p.add_argument("--limit", type=int, default=20)
@@ -53,6 +56,16 @@ def run(args) -> int:
                 print(compare_table(group, baseline=args.baseline_preset))
                 if args.markdown:
                     print("\n" + compare_markdown_table(group, baseline=args.baseline_preset))
+        if getattr(args, "by_steps", False):
+            step_groups: dict[tuple[str, int], list[dict]] = {}
+            for r in rows:
+                step_groups.setdefault((str(r.get("model") or "?"), int(r.get("size") or 0)),
+                                       []).append(r)
+            for (model_name, size), group in sorted(step_groups.items()):
+                print(f"\n== 多步数汇总  {model_name} | {size}px ==")
+                print(steps_compare_table(group, baseline=args.baseline_preset))
+                if args.markdown:
+                    print("\n" + steps_compare_markdown_table(group, baseline=args.baseline_preset))
         if args.markdown:
             md = [dict(preset=r.get("preset") or r.get("mode") or "?",
                        size=r.get("size"), n=measurement_count(r),

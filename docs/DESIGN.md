@@ -13,11 +13,12 @@
 ## 分层与单向依赖
 
 ```text
-capability.py  ──►  config.py  ──►  passes/  ──►  runtime/  ──►  cli/
-（唯一读硬件）      （策略+preset）   （改模型）     （加载/计时/出图）   （参数解析）
-                                        │
-                                        ├──► analysis/（trace 归因 / 逐层统计）
-                                        └──► validate/（SSIM / relL2 / gate）
+capability.py  ──►  config.py  ──►  passes/  ──►  runtime/  ──►  engine/  ──►  serving/
+（唯一读硬件）      （策略+preset）   （改模型）     （加载/计时/出图）  （调度/缓存）   （HTTP API）
+                                        │              │
+                                        ├──► analysis/（trace 归因 / 逐层统计 / 汇总 / 绘图）
+                                        ├──► validate/（SSIM / relL2 / gate）
+                                        └──► cli/（含 scripts/bench_steps.sh 多步数编排）
 ```
 
 四条硬约束保证优化行为可复核、可预测：
@@ -102,7 +103,8 @@ class ModelAdapter(ABC):
 | `trace.py` | Chrome trace → Kernel 分类统计 | 仅统计 `ph=X, cat=kernel`；**先判 attention 再判 GEMM**（避免 `fmha_*_sm70` 因含 `cutlass`/`sm70` 被误归入 GEMM） |
 | `layer_stats.py` | 逐层统计 `\|x\|max` / `\|out\|max` / `rowsum` 与所需 $k$ | 仅用于未替换的原始模型（替换后已非 `nn.Linear`）；结束后通过 `remove()` 彻底卸载 hook |
 | `profiler.py` | 第 1 次 forward 挂 profiler，第 2 次记干净墙钟 | Profiler 会放大空转率，绝对时间以干净墙钟为准；`try/finally` 确保异常也恢复 forward 与 hook |
-| `report.py` | 汇总落盘 JSON → 终端 / Markdown 表格 | 支持 `bench` / `profile` / `trace` 与 `--compare` A/B 加速表 |
+| `report.py` | 汇总落盘 JSON → 终端 / Markdown 表格 | 支持 `bench` / `profile` / `trace`、`--compare` A/B 加速表与 `--by-steps` 多步数汇总 |
+| `plot.py` | 从对比 JSON 绘制 PNG 图表 | 单一事实源读取 `compare_*.json` / `compare_steps_*.json`，产出消融与多步数趋势图 |
 
 ### 质量门限（`volta_t2iopt/validate/`）
 
@@ -132,10 +134,10 @@ class ModelAdapter(ABC):
 
 | 层级 | 方式 | 当前状态 |
 |---|---|---|
-| 决策 / 配置 / Pass 契约 / 指标 / 分类 / 计时 / 报表 | CPU-only `pytest`（无需 GPU 与模型权重） | **102 个用例** |
+| 决策 / 配置 / Pass 契约 / 指标 / 分类 / 计时 / 报表 / 引擎 / 服务 | CPU-only `pytest`（无需 GPU 与模型权重） | **118 个用例** |
 | 端到端冒烟 | `volta-t2iopt bench --size 512 --steps 2`（含预热 + 3 轮，约 30 s） | 手工真机验证 |
 | 质量回归 | `volta-t2iopt validate --fp32-ref ...` + `GateCriteria` | 手工真机验证（需 `fp32` 权重） |
-| 性能回归 | `volta-t2iopt bench --compare noop v100_sm70 --assert-min-speedup 5.0` | 手工真机验证（独立子进程） |
+| 性能回归 | `volta-t2iopt bench --compare noop v100_sm70 --assert-min-speedup 5.0`（支持 `--steps-list`） | 手工真机验证（独立子进程，已覆盖 9–200 步） |
 
 > [!TIP]
 > 本仓库不伪造 GPU CI：共享单卡 V100 上的实测结果均按统一协议采集并归档至文档与 `results/`，详见 [基准测试协议](BENCHMARKING.md)。

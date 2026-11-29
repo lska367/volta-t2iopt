@@ -140,22 +140,31 @@ def bench_table(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def compare_table(rows: list[dict], baseline: str | None = None) -> str:
-    """A/B 对照：以 baseline（默认第一行）为 1.00×，比较每 forward 与端到端。"""
-    rows = [r for r in rows if latency_value(r, "ms_per_fwd") is not None]
-    if not rows:
-        return "没有可对比的 bench 结果"
-    # 同一档有多条记录（不同时间跑的）时只留测量次数最多的那条
+def _pick_by_preset(rows: list[dict]) -> list[dict]:
+    """同一档有多条记录时只保留测量次数最多的那条，保持出现顺序。"""
     picked: dict[str, dict] = {}
     for r in rows:
         key = str(r.get("preset") or r.get("mode") or "?")
         if key not in picked or measurement_count(r) > measurement_count(picked[key]):
             picked[key] = r
-    rows = list(picked.values())
-    base = None
+    return list(picked.values())
+
+
+def _pick_baseline(rows: list[dict], baseline: str | None = None) -> dict:
     if baseline:
-        base = next((r for r in rows if str(r.get("preset")) == baseline), None)
-    base = base or rows[0]
+        found = next((r for r in rows if str(r.get("preset") or r.get("mode")) == baseline), None)
+        if found is not None:
+            return found
+    return rows[0]
+
+
+def compare_table(rows: list[dict], baseline: str | None = None) -> str:
+    """A/B 对照：以 baseline（默认第一行）为 1.00×，比较每 forward 与端到端。"""
+    rows = [r for r in rows if latency_value(r, "ms_per_fwd") is not None]
+    if not rows:
+        return "没有可对比的 bench 结果"
+    rows = _pick_by_preset(rows)
+    base = _pick_baseline(rows, baseline)
     base_ms = latency_value(base, "ms_per_fwd") or 1.0
     base_total = latency_value(base, "end_to_end_ms") or latency_value(base, "total_ms") or 1.0
 
@@ -190,14 +199,8 @@ def compare_markdown_table(rows: list[dict], baseline: str | None = None) -> str
     rows = [r for r in rows if latency_value(r, "ms_per_fwd") is not None]
     if not rows:
         return "(空)"
-    picked: dict[str, dict] = {}
-    for r in rows:
-        key = str(r.get("preset") or r.get("mode") or "?")
-        if key not in picked or measurement_count(r) > measurement_count(picked[key]):
-            picked[key] = r
-    rows = list(picked.values())
-    base = next((r for r in rows if str(r.get("preset")) == baseline), None) if baseline else None
-    base = base or rows[0]
+    rows = _pick_by_preset(rows)
+    base = _pick_baseline(rows, baseline)
     base_ms = latency_value(base, "ms_per_fwd") or 0.0
     base_total = latency_value(base, "end_to_end_ms") or latency_value(base, "total_ms") or 0.0
 
@@ -236,6 +239,108 @@ def compare_markdown_table(rows: list[dict], baseline: str | None = None) -> str
     return render_markdown_table(md_rows, cols)
 
 
+def _group_by_steps(rows: list[dict]) -> list[tuple[int, list[dict]]]:
+    groups: dict[int, list[dict]] = {}
+    for r in rows:
+        groups.setdefault(int(r.get("steps") or 0), []).append(r)
+    return sorted(groups.items(), key=lambda kv: kv[0])
+
+
+def _denoise_ms(row: dict, total_ms: float, vae_ms: float) -> float:
+    val = latency_value(row, "denoise_ms")
+    if val is not None:
+        return val
+    return max(total_ms - vae_ms, 0.0)
+
+
+def steps_compare_table(rows: list[dict], baseline: str | None = None) -> str:
+    """按采样步数升序汇总多步数 bench 结果，组内按 baseline 计算加速比。"""
+    rows = [r for r in rows if latency_value(r, "ms_per_fwd") is not None]
+    if not rows:
+        return "没有可汇总的多步数 bench 结果"
+
+    head = (f"{'step':>5s} {'preset':12s} {'ms/fwd':>7s} {'±%':>5s} {'fwd加速':>7s} "
+            f"{'去噪 s':>8s} {'端到端 s':>8s} {'e2e加速':>7s} {'VAE s':>6s} "
+            f"{'峰值GiB':>7s} {'SM MHz':>7s} {'满频%':>5s} {'n':>2s}")
+    lines = [head]
+    for step_cnt, group in _group_by_steps(rows):
+        picked = _pick_by_preset(group)
+        base = _pick_baseline(picked, baseline)
+        base_ms = latency_value(base, "ms_per_fwd") or 0.0
+        base_total = latency_value(base, "end_to_end_ms") or latency_value(base, "total_ms") or 0.0
+        multi_preset = len(picked) > 1
+        for r in picked:
+            med = latency_value(r, "ms_per_fwd") or 0.0
+            total = latency_value(r, "end_to_end_ms") or latency_value(r, "total_ms") or 0.0
+            vae = latency_value(r, "vae_ms") or 0.0
+            denoise = _denoise_ms(r, total, vae)
+            peak = latency_value(r, "peak_gib", "max") or latency_value(r, "peak_gib") or 0.0
+            rsd, _lo, _hi = _spread(r)
+            clock, pct, _thr = _clock(r)
+            fwd_gain = f"{base_ms / med:6.2f}×" if (base_ms > 0 and med > 0) else "    n/a"
+            e2e_gain = f"{base_total / total:6.2f}×" if (base_total > 0 and total > 0) else "    n/a"
+            mark = " ←基准" if (multi_preset and r is base) else ""
+            lines.append(
+                f"{step_cnt:5d} {str(r.get('preset') or r.get('mode') or '?'):12s} "
+                f"{med:7.0f} {('-' if rsd is None else f'{rsd:5.1f}')} "
+                f"{fwd_gain} {denoise / 1000:8.2f} {total / 1000:8.2f} {e2e_gain} "
+                f"{vae / 1000:6.2f} {peak:7.2f} "
+                f"{('' if clock is None else f'{clock:7.0f}')} "
+                f"{('' if pct is None else f'{pct:5.0f}')} {measurement_count(r):2d}"
+                f"{mark}"
+            )
+    lines.append("说明：按采样步数升序汇总；同一步数内以基准档为 1.00× 计算加速比（取各轮中位数）。")
+    return "\n".join(lines)
+
+
+def steps_compare_markdown_table(rows: list[dict], baseline: str | None = None) -> str:
+    """将多步数 bench 对比结果渲染为 Markdown 表格（按步数升序）。"""
+    rows = [r for r in rows if latency_value(r, "ms_per_fwd") is not None]
+    if not rows:
+        return "(空)"
+
+    md_rows: list[dict] = []
+    for step_cnt, group in _group_by_steps(rows):
+        picked = _pick_by_preset(group)
+        base = _pick_baseline(picked, baseline)
+        base_ms = latency_value(base, "ms_per_fwd") or 0.0
+        base_total = latency_value(base, "end_to_end_ms") or latency_value(base, "total_ms") or 0.0
+        multi_preset = len(picked) > 1
+        for r in picked:
+            med = latency_value(r, "ms_per_fwd") or 0.0
+            total = latency_value(r, "end_to_end_ms") or latency_value(r, "total_ms") or 0.0
+            vae = latency_value(r, "vae_ms") or 0.0
+            denoise = _denoise_ms(r, total, vae)
+            alloc = latency_value(r, "peak_gib", "max") or latency_value(r, "peak_gib") or 0.0
+            resv = latency_value(r, "peak_reserved_gib", "max") or latency_value(r, "peak_reserved_gib") or 0.0
+            rsd, _lo, _hi = _spread(r)
+            clock, pct, _thr = _clock(r)
+            preset = str(r.get("preset") or r.get("mode") or "?")
+            preset_cell = f"`{preset}` (baseline)" if (multi_preset and r is base) else f"`{preset}`"
+            fwd_gain = f"{base_ms / med:.2f}×" if (base_ms > 0 and med > 0) else "n/a"
+            e2e_gain = f"{base_total / total:.2f}×" if (base_total > 0 and total > 0) else "n/a"
+            vram = f"{alloc:.2f} / {resv:.2f}" if resv > 0 else f"{alloc:.2f}"
+            clk = f"{clock:.0f} MHz ({pct:.0f}%)" if (clock is not None and pct is not None) else "-"
+            md_rows.append({
+                "Steps": str(step_cnt),
+                "Preset": preset_cell,
+                "端到端 (s)": f"{total / 1000:.2f}",
+                "端到端加速": e2e_gain,
+                "Denoise (s)": f"{denoise / 1000:.2f}",
+                "每 Forward (ms)": f"{med:.0f}",
+                "Forward 加速": fwd_gain,
+                "RSD": "-" if rsd is None else f"±{rsd:.2f}%",
+                "VAE (s)": f"{vae / 1000:.2f}",
+                "峰值显存 Alloc/Resv (GiB)": vram,
+                "SM 时钟": clk,
+                "n": str(measurement_count(r)),
+            })
+    cols = ["Steps", "Preset", "端到端 (s)", "端到端加速", "Denoise (s)",
+            "每 Forward (ms)", "Forward 加速", "RSD", "VAE (s)",
+            "峰值显存 Alloc/Resv (GiB)", "SM 时钟", "n"]
+    return render_markdown_table(md_rows, cols)
+
+
 def suite_table(rows: list[dict]) -> str:
     """profile / matrix 结果的对照表：档位 × 分辨率 × 时间 × 分类占比。"""
     rows = [r for r in rows if "size" in r and ("fwd_clean_ms" in r or "fwd_profiled_ms" in r)]
@@ -257,4 +362,4 @@ def suite_table(rows: list[dict]) -> str:
 
 __all__ = ["render_markdown_table", "load_jsons", "filter_kind", "latency_value",
            "measurement_count", "bench_table", "compare_table", "compare_markdown_table",
-           "suite_table"]
+           "steps_compare_table", "steps_compare_markdown_table", "suite_table"]

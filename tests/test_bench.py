@@ -559,3 +559,232 @@ def test_bench_compare_supports_multiple_sizes_and_markdown(monkeypatch, tmp_pat
     out = capsys.readouterr().out
     assert "512px / 9 step" in out and "1024px / 9 step" in out
     assert "| Preset |" in out
+
+
+# --- 多步数测算 / 断点续跑 / dry-run / 绘图 ---
+def test_bench_steps_list_and_invalid_values(tmp_path, capsys):
+    args = _bench_args([
+        "bench", "--compare", "noop", "v100_sm70",
+        "--steps-list", "9", "36", "72", "144", "200",
+        "--skip-existing", "--dry-run",
+    ])
+    assert args.steps_list == [9, 36, 72, 144, 200]
+    assert args.skip_existing is True
+    assert args.dry_run is True
+
+    bad = _bench_args(["bench", "--steps-list", "9", "0", "--out", str(tmp_path)])
+    assert bench_cli.run(bad) == 2
+    assert "正整数" in capsys.readouterr().out
+
+
+def test_bench_compare_multi_steps_runs_and_summarizes(monkeypatch, tmp_path, capsys):
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, check=False):
+        seen_cmds.append(cmd)
+        preset = cmd[cmd.index("--preset") + 1]
+        size = int(cmd[cmd.index("--size") + 1])
+        steps = int(cmd[cmd.index("--steps") + 1])
+        ms = 20000.0 if preset == "noop" else 4000.0
+        jf = tmp_path / f"bench_z-image-turbo_{preset}_{size}_{steps}step_steps.json"
+        jf.write_text(json.dumps(_bench_json(
+            preset=preset, size=size, steps=steps,
+            latency=dict(n=3,
+                         ms_per_fwd=dict(n=3, median=ms, min=ms, max=ms, rsd_pct=0.1),
+                         denoise_ms=dict(n=3, median=ms * steps),
+                         end_to_end_ms=dict(n=3, median=ms * steps + 900.0),
+                         vae_ms=dict(n=3, median=900.0),
+                         peak_gib=dict(n=3, max=14.1),
+                         peak_reserved_gib=dict(n=3, max=17.5)),
+        )))
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(bench_cli.subprocess, "run", fake_run)
+    args = _bench_args([
+        "bench", "--compare", "noop", "v100_sm70",
+        "--size", "1024", "--steps-list", "9", "36", "72", "144", "200",
+        "--tag", "steps", "--out", str(tmp_path), "--markdown",
+    ])
+    rc = bench_cli.run(args)
+    assert rc == 0
+    assert len(seen_cmds) == 10
+    for s in (9, 36, 72, 144, 200):
+        assert (tmp_path / f"compare_z-image-turbo_1024_{s}step_steps.json").exists()
+    summary_file = tmp_path / "compare_steps_z-image-turbo_1024_steps.json"
+    assert summary_file.exists()
+    summary = json.loads(summary_file.read_text())
+    assert summary["kind"] == "compare_steps"
+    assert summary["steps_list"] == [9, 36, 72, 144, 200]
+    assert len(summary["rows"]) == 10
+    out = capsys.readouterr().out
+    assert "多步数汇总 (9,36,72,144,200 step)" in out
+    assert "| Steps | Preset |" in out
+
+
+def test_bench_single_preset_multi_steps_sweep(monkeypatch, tmp_path, capsys):
+    seen_steps: list[int] = []
+
+    def fake_run(cmd, check=False):
+        steps = int(cmd[cmd.index("--steps") + 1])
+        seen_steps.append(steps)
+        jf = tmp_path / f"bench_z-image-turbo_v100_sm70_1024_{steps}step.json"
+        jf.write_text(json.dumps(_bench_json(
+            preset="v100_sm70", size=1024, steps=steps,
+            latency=dict(n=3,
+                         ms_per_fwd=dict(n=3, median=4500.0, min=4490.0, max=4510.0, rsd_pct=0.2),
+                         denoise_ms=dict(n=3, median=4500.0 * steps),
+                         end_to_end_ms=dict(n=3, median=4500.0 * steps + 900.0),
+                         vae_ms=dict(n=3, median=900.0),
+                         peak_gib=dict(n=3, max=14.1)),
+        )))
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(bench_cli.subprocess, "run", fake_run)
+    args = _bench_args([
+        "bench", "--preset", "v100_sm70", "--size", "1024",
+        "--steps-list", "9", "36", "72", "144", "200",
+        "--out", str(tmp_path), "--markdown",
+    ])
+    rc = bench_cli.run(args)
+    assert rc == 0
+    assert seen_steps == [9, 36, 72, 144, 200]
+    summary_file = tmp_path / "bench_steps_z-image-turbo_v100_sm70_1024.json"
+    assert summary_file.exists()
+    summary = json.loads(summary_file.read_text())
+    assert summary["kind"] == "bench_steps"
+    assert len(summary["rows"]) == 5
+    out = capsys.readouterr().out
+    assert "| Steps | Preset |" in out
+
+
+def test_bench_skip_existing_reuses_valid_and_reruns_invalid(monkeypatch, tmp_path):
+    # 9step: 有效缓存 (n=3, img_nan=False) -> 应跳过
+    (tmp_path / "bench_z-image-turbo_v100_sm70_1024_9step.json").write_text(
+        json.dumps(_bench_json(preset="v100_sm70", size=1024, steps=9, img_nan=False))
+    )
+    # 36step: repeats 不足 (n=1 < 3) -> 应重跑
+    (tmp_path / "bench_z-image-turbo_v100_sm70_1024_36step.json").write_text(
+        json.dumps(_bench_json(preset="v100_sm70", size=1024, steps=36,
+                               latency=dict(n=1, ms_per_fwd=dict(n=1, median=4500.0))))
+    )
+    # 72step: img_nan=True -> 应重跑
+    (tmp_path / "bench_z-image-turbo_v100_sm70_1024_72step.json").write_text(
+        json.dumps(_bench_json(preset="v100_sm70", size=1024, steps=72, img_nan=True))
+    )
+
+    rerun_steps: list[int] = []
+
+    def fake_run(cmd, check=False):
+        steps = int(cmd[cmd.index("--steps") + 1])
+        rerun_steps.append(steps)
+        jf = tmp_path / f"bench_z-image-turbo_v100_sm70_1024_{steps}step.json"
+        jf.write_text(json.dumps(_bench_json(preset="v100_sm70", size=1024, steps=steps, img_nan=False)))
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(bench_cli.subprocess, "run", fake_run)
+    args = _bench_args([
+        "bench", "--preset", "v100_sm70", "--size", "1024",
+        "--steps-list", "9", "36", "72", "--repeats", "3",
+        "--skip-existing", "--out", str(tmp_path),
+    ])
+    rc = bench_cli.run(args)
+    assert rc == 0
+    assert rerun_steps == [36, 72]
+
+
+def test_bench_dry_run_skips_model_load_and_subprocess(monkeypatch, tmp_path, capsys):
+    def fail(*_a, **_k):
+        raise AssertionError("dry-run 不应加载模型或启动子进程")
+
+    monkeypatch.setattr(bench_cli, "load_optimized", fail)
+    monkeypatch.setattr(bench_cli.subprocess, "run", fail)
+
+    rc_single = bench_cli.run(_bench_args(["bench", "--preset", "v100_sm70", "--dry-run"]))
+    rc_compare = bench_cli.run(_bench_args([
+        "bench", "--compare", "noop", "v100_sm70",
+        "--steps-list", "9", "36", "72", "144", "200", "--out", str(tmp_path), "--dry-run",
+    ]))
+    assert rc_single == 0 and rc_compare == 0
+    out = capsys.readouterr().out
+    assert "[dry-run]" in out
+    assert out.count("--steps 200") == 2
+
+
+def test_steps_compare_tables_and_report_by_steps(tmp_path, capsys):
+    from volta_t2iopt.analysis.report import steps_compare_markdown_table, steps_compare_table
+
+    rows = []
+    for steps in (200, 9, 36):  # 故意乱序输入，校验按步数升序
+        rows.append(_bench_json(
+            preset="noop", size=1024, steps=steps,
+            latency=dict(n=3, ms_per_fwd=dict(n=3, median=20000.0, min=19900.0, max=20100.0, rsd_pct=0.2),
+                         denoise_ms=dict(n=3, median=20000.0 * steps),
+                         end_to_end_ms=dict(n=3, median=20000.0 * steps + 5000.0),
+                         vae_ms=dict(n=3, median=5000.0), peak_gib=dict(n=3, max=17.6)),
+        ))
+        rows.append(_bench_json(
+            preset="v100_sm70", size=1024, steps=steps,
+            latency=dict(n=3, ms_per_fwd=dict(n=3, median=4000.0, min=3990.0, max=4010.0, rsd_pct=0.1),
+                         denoise_ms=dict(n=3, median=4000.0 * steps),
+                         end_to_end_ms=dict(n=3, median=4000.0 * steps + 900.0),
+                         vae_ms=dict(n=3, median=900.0), peak_gib=dict(n=3, max=14.1),
+                         peak_reserved_gib=dict(n=3, max=17.5)),
+        ))
+
+    txt = steps_compare_table(rows, baseline="noop")
+    md = steps_compare_markdown_table(rows, baseline="noop")
+    assert txt.index("    9 ") < txt.index("   36 ") < txt.index("  200 ")
+    assert "5.00×" in txt
+    assert "| 9 | `noop` (baseline) |" in md
+    assert "| 200 | `v100_sm70` |" in md
+
+    # 汇总 JSON（compare_steps / bench_steps）不应混入 collect_bench_rows
+    for i, r in enumerate(rows):
+        (tmp_path / f"bench_{i}.json").write_text(json.dumps(r))
+    (tmp_path / "compare_steps_z-image-turbo_1024.json").write_text(
+        json.dumps(dict(kind="compare_steps", size=1024, total_ms=1.0, rows=rows))
+    )
+    (tmp_path / "bench_steps_z-image-turbo_v100_sm70_1024.json").write_text(
+        json.dumps(dict(kind="bench_steps", size=1024, total_ms=1.0, rows=rows))
+    )
+    collected = report_cli.collect_bench_rows(tmp_path)
+    assert len(collected) == 6
+
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    report_cli.add_parser(sub, "report")
+    r_args = ap.parse_args(["report", "--dir", str(tmp_path), "--what", "bench",
+                            "--by-steps", "--markdown", "--baseline-preset", "noop"])
+    assert report_cli.run(r_args) == 0
+    out = capsys.readouterr().out
+    assert "多步数汇总  z-image-turbo | 1024px" in out
+    assert "| Steps | Preset |" in out
+
+
+def test_plot_steps_scaling_generates_png(tmp_path):
+    pytest.importorskip("matplotlib")
+    from volta_t2iopt.analysis.plot import plot_steps_scaling
+
+    rows = []
+    for steps in (9, 36, 72, 144, 200):
+        for preset, ms, alloc, resv in (
+            ("noop", 24000.0, 17.6, 27.3),
+            ("v100_sm70", 4600.0, 14.1, 17.5),
+        ):
+            rows.append(_bench_json(
+                preset=preset, size=1024, steps=steps,
+                latency=dict(n=3,
+                             ms_per_fwd=dict(n=3, median=ms, min=ms, max=ms, rsd_pct=0.1),
+                             denoise_ms=dict(n=3, median=ms * steps),
+                             end_to_end_ms=dict(n=3, median=ms * steps + 900.0),
+                             vae_ms=dict(n=3, median=900.0),
+                             peak_gib=dict(n=3, max=alloc),
+                             peak_reserved_gib=dict(n=3, max=resv)),
+            ))
+    (tmp_path / "compare_steps_z-image-turbo_1024_steps.json").write_text(
+        json.dumps(dict(kind="compare_steps", size=1024, rows=rows))
+    )
+    out_png = tmp_path / "steps_scaling.png"
+    res = plot_steps_scaling(tmp_path, out_png, steps_list=(9, 36, 72, 144, 200), tag="steps")
+    assert res == out_png
+    assert out_png.exists() and out_png.stat().st_size > 1024

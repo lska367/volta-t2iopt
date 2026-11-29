@@ -74,14 +74,21 @@ class SDXLAdapter(ModelAdapter):
         return GenerationConditions(prompt=prompt, tensors=tensors, extras=extras)
 
     def run(self, pipe, conditions: GenerationConditions, *, size: int, steps: int,
-            seed: int = 0, output_type: str = "pil", callback=None) -> list:
+            seed: int = 0, output_type: str = "pil", callback=None,
+            width: int | None = None, height: int | None = None,
+            guidance_scale: float | None = None, num_images: int = 1) -> list:
         dev = self.pipe_device(pipe)
+        w = int(width or size)
+        h = int(height or size)
+        gs = self.default_guidance if guidance_scale is None else float(guidance_scale)
         kwargs: dict[str, Any] = dict(
-            height=size, width=size, num_inference_steps=steps,
-            guidance_scale=self.default_guidance,
+            height=h, width=w, num_inference_steps=steps,
+            guidance_scale=gs,
             generator=torch.Generator(dev).manual_seed(seed),
             output_type=output_type, callback_on_step_end=callback, return_dict=False,
         )
+        if num_images > 1:
+            kwargs["num_images_per_prompt"] = int(num_images)
         kwargs["prompt_embeds"] = conditions.tensors[0].to(dev)
         if len(conditions.tensors) > 1:
             kwargs["negative_prompt_embeds"] = conditions.tensors[1].to(dev)

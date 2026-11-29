@@ -44,15 +44,26 @@ class GenericAdapter(ModelAdapter):
         return GenerationConditions(prompt=prompt, tensors=tensors)
 
     def run(self, pipe, conditions: GenerationConditions, *, size: int, steps: int,
-            seed: int = 0, output_type: str = "pil", callback=None) -> list:
+            seed: int = 0, output_type: str = "pil", callback=None,
+            width: int | None = None, height: int | None = None,
+            guidance_scale: float | None = None, num_images: int = 1) -> list:
         dev = self.pipe_device(pipe)
+        w = int(width or size)
+        h = int(height or size)
         kwargs: dict[str, Any] = dict(
-            height=size, width=size, num_inference_steps=steps,
+            height=h, width=w, num_inference_steps=steps,
             generator=torch.Generator(dev).manual_seed(seed),
             output_type=output_type, callback_on_step_end=callback, return_dict=False,
         )
+        if guidance_scale is not None:
+            kwargs["guidance_scale"] = float(guidance_scale)
+        if num_images > 1:
+            kwargs["num_images_per_prompt"] = int(num_images)
         if conditions.tensors:
             kwargs["prompt_embeds"] = conditions.tensors[0].to(dev)
+        for k, v in conditions.extras.items():
+            if torch.is_tensor(v):
+                kwargs[k] = v.to(dev)
         out = pipe(**kwargs)
         images = out[0] if isinstance(out, (tuple, list)) else out
         return list(images) if isinstance(images, (list, tuple)) else [images]

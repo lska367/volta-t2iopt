@@ -5,7 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from .base import GenerationConditions, ModelAdapter, WeightCacheSpec
+from .flux import FluxAdapter
 from .generic import GenericAdapter
+from .sd3 import SD3Adapter
 from .sdxl import SDXLAdapter
 from .zimage import ZImageAdapter
 
@@ -14,11 +16,17 @@ REGISTRY: dict[str, type[ModelAdapter]] = {
     "zimage": ZImageAdapter,
     "sdxl-turbo": SDXLAdapter,
     "sdxl": SDXLAdapter,
+    "flux-schnell": FluxAdapter,
+    "flux": FluxAdapter,
+    "sd3": SD3Adapter,
+    "sd3.5": SD3Adapter,
 }
 
 _BY_CLASS = {
     "ZImagePipeline": ZImageAdapter,
     "StableDiffusionXLPipeline": SDXLAdapter,
+    "FluxPipeline": FluxAdapter,
+    "StableDiffusion3Pipeline": SD3Adapter,
     "StableDiffusionPipeline": GenericAdapter,
 }
 
@@ -54,4 +62,5 @@ def detect_adapter(pipe) -> ModelAdapter:
 
 
 __all__ = ["ModelAdapter", "WeightCacheSpec", "GenerationConditions", "GenericAdapter",
-           "SDXLAdapter", "ZImageAdapter", "REGISTRY", "get_adapter", "detect_adapter"]
+           "FluxAdapter", "SD3Adapter", "SDXLAdapter", "ZImageAdapter",
+           "REGISTRY", "get_adapter", "detect_adapter"]

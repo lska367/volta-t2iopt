@@ -82,8 +82,13 @@ class ModelAdapter(ABC):
 
     @abstractmethod
     def run(self, pipe, conditions: GenerationConditions, *, size: int, steps: int,
-            seed: int = 0, output_type: str = "pil", callback=None) -> list:
-        """跑一次生成，返回图片列表。"""
+            seed: int = 0, output_type: str = "pil", callback=None,
+            width: int | None = None, height: int | None = None,
+            guidance_scale: float | None = None, num_images: int = 1) -> list:
+        """跑一次生成，返回图片列表。
+
+        `width`/`height` 缺省时回退到 `size`；`guidance_scale` 缺省时回退到 `default_guidance`。
+        """
 
     # --- 展示 ---
     def default_path(self, root=None) -> Any:

@@ -3,13 +3,13 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch 2.0–2.8](https://img.shields.io/badge/PyTorch-2.0--2.8%20(cu128)-ee4c2c.svg)](https://pytorch.org/)
 [![Target GPU](https://img.shields.io/badge/GPU-Volta%20%2F%20Turing%20(sm__70%2F75)-76b900.svg)](#环境要求与安装)
-[![Tests](https://img.shields.io/badge/tests-102%20passed%20(CPU--only)-brightgreen.svg)](#开发与测试)
+[![Tests](https://img.shields.io/badge/tests-118%20passed%20(CPU--only)-brightgreen.svg)](#开发与测试)
 
-> **在 pre-Ampere GPU（Volta / Turing）上，将 `bf16`-native 文生图扩散模型安全迁移至 `fp16` Tensor Core 的精度优化工具库。**
+> **面向 pre-Ampere GPU（Volta / Turing）优化的文生图（T2I）推理引擎：将 `bf16`-native 扩散模型安全迁移至 `fp16` Tensor Core，并提供完整推理调度、Prompt 缓存与 OpenAI 兼容 HTTP 服务。**
 
-`volta-t2iopt` 并非通用推理框架封装，它专注解决一个明确的硬件—模型失配问题：**现代 `bf16`-native DiT 模型运行在仅具备 `fp16` Tensor Core 的显卡上时，会回退到 `fp32` SIMT 执行，损失近 9× 算力。**
+`volta-t2iopt` 专注解决一个明确的硬件—模型失配问题：**现代 `bf16`-native DiT 模型（如 Z-Image-Turbo、FLUX.1、SD3/3.5）运行在仅具备 `fp16` Tensor Core 的 Volta 显卡上时，会回退到 `fp32` SIMT 执行，损失近 9× 算力。**
 
-本库提供「硬件能力探针 → 可组合/可回滚优化 Pass → 端到端基准测试与质量门限」的完整闭环：每个 Pass 均可一键回滚，并在日志中明确解释启用或跳过的依据。
+本项目提供从底层优化到上层服务的完整闭环：**硬件能力探针 → 可组合/可回滚优化 Pass → 单卡防 OOM 推理引擎（LRU 缓存 / TE CPU-Offload / 有界调度） → OpenAI 兼容 HTTP 服务 → 端到端基准测试与质量门限**。
 
 ```text
 Tesla V100-32GB (sm_70) · Z-Image-Turbo 6B DiT · 1024×1024 / 9 steps（warmup 1 + repeats 3，中位数）
@@ -78,7 +78,7 @@ pip install -e ".[dev]"
 ### 验证安装
 
 ```bash
-pytest -q   # 运行 102 个 CPU-only 单元测试（无需 GPU 与模型权重）
+pytest -q   # 运行 118 个 CPU-only 单元测试（无需 GPU 与模型权重）
 ```
 
 ---
@@ -91,25 +91,34 @@ pytest -q   # 运行 102 个 CPU-only 单元测试（无需 GPU 与模型权重�
 # 1. 探测当前 GPU 张量核能力并输出推荐配置（--measure 附带实测 GEMM/SDPA）
 volta-t2iopt probe --measure
 
-# 2. 一次性构建离线缓存（bf16 权重 + 固定 Prompt 文本条件，跳过 7.5 GB Text Encoder 加载）
+# 2. 直接执行文生图推理（单张 / 批量，支持 --offload-te 兼容任意 Prompt）
+volta-t2iopt infer -p portrait --size 1024 --steps 9 -o out.png
+
+# 3. 启动 HTTP 推理服务（兼容 OpenAI /v1/images/generations 与原生 /v1/generate）
+volta-t2iopt serve --config configs/engine_v100.toml --host 0.0.0.0 --port 8000
+
+# 4. 一次性构建离线缓存（bf16 权重 + 固定 Prompt 文本条件，跳过 7.5 GB Text Encoder 加载）
 volta-t2iopt cache all
 
-# 3. 端到端基准测试（默认预热 1 轮 + 测量 3 轮，输出中位数与离散度）
+# 5. 端到端基准测试（默认预热 1 轮 + 测量 3 轮，输出中位数与离散度）
 volta-t2iopt bench --preset auto --size 1024 --steps 9
 
-# 4. 多档 / 多分辨率 A/B 对比（每档独立子进程，支持直接输出 Markdown 表）
+# 6. 多档 / 多分辨率 / 多步数 A/B 对比（每档独立子进程，支持直接输出 Markdown 表）
 volta-t2iopt bench --compare noop s2 s3 v100_sm70 --size 1024 --steps 9 --markdown
 volta-t2iopt bench --compare noop v100_sm70 --sizes 512 768 1024 --steps 9 --markdown
+volta-t2iopt bench --compare noop v100_sm70 --size 1024 --steps-list 9 36 72 144 200 --skip-existing --markdown
+./scripts/bench_steps.sh --dry-run    # 预览 9/36/72/144/200 步完整编排脚本
 
-# 5. 质量门限验收（支持 --fp32-ref 真值判定与 --baseline 诊断对比）
+# 7. 质量门限验收（支持 --fp32-ref 真值判定与 --baseline 诊断对比）
 volta-t2iopt validate --preset v100_sm70 --size 1024 --steps 9 \
   --baseline results/val_z-image-turbo_noop_1024_9step_base
 
-# 6. 单次 Forward Kernel 归因与逐层激活统计
+# 8. 单次 Forward Kernel 归因与逐层激活统计
 volta-t2iopt profile --preset v100_sm70 --size 1024
 
-# 7. 汇总已落盘的实验结果
+# 9. 汇总已落盘的实验结果
 volta-t2iopt report --compare
+volta-t2iopt report --by-steps --markdown
 ```
 
 ### Python API
@@ -117,19 +126,18 @@ volta-t2iopt report --compare
 ```python
 import volta_t2iopt as vt
 
-# 查看硬件能力与微基准实测
-print(vt.probe(measure=True).summary())
+# 方式一（推荐）：使用完整的 VoltaT2IEngine 推理引擎
+cfg = vt.EngineConfig(model="z-image-turbo", preset="auto", enable_vae_slicing=True)
+with vt.VoltaT2IEngine(cfg) as engine:
+    print(engine.optimization_summary())
+    resp = engine.generate("portrait", width=1024, height=1024, steps=9, seed=42)
+    resp.save("out.png")
+    print(resp.timing.summary_line())
 
-# 方式一：加载并应用优化（一步到位）
-pipe, sess = vt.load_optimized("z-image-turbo", preset="auto")
-print(sess.summary())  # 打印每个 pass 的启用/跳过状态与原因
+# 方式二：嵌入 HTTP 服务并用客户端调用
+# with vt.T2IServer(engine, port=8000) as server: ...
 
-res = vt.generate(pipe, sess.adapter, prompt="portrait", size=1024, steps=9)
-print(res.timing.summary_line())
-
-sess.revert()          # 一键回滚至原始状态
-
-# 方式二：对已有 diffusers pipeline 使用上下文管理器
+# 方式三：对已有 diffusers pipeline 使用底层上下文管理器
 with vt.optimize(pipe, preset="auto") as sess:
     ...
 ```
@@ -190,15 +198,20 @@ volta_t2iopt/
 ├── capability.py     # 硬件能力探针（唯一读取硬件属性的层）
 ├── config.py         # OptimizerConfig、preset 解析、环境变量覆盖与 auto 推导
 ├── presets/          # v100_sm70 | s3 | s2 | noop (.toml)
-├── passes/           # Pass 协议 + hybrid_linear | attn_fp16 | decoder_fp16
-├── models/           # ModelAdapter 协议 + zimage | sdxl | generic
+├── passes/           # Pass 协议 + hybrid_linear | attn_fp16 | decoder_fp16 | vae_memory
+├── models/           # ModelAdapter 协议 + zimage | flux | sd3 | sdxl | generic
 ├── runtime/          # loader / cache / timing (CUDA event) / env (GPU 状态留痕) / generate
-├── analysis/         # Chrome trace 归因、逐层激活统计、profiler、报表汇总
+├── engine/           # VoltaT2IEngine、PromptEmbedCache (LRU)、InferenceScheduler (有界 FIFO)
+├── serving/          # 零依赖 HTTP 服务（原生 + OpenAI Images API）与 T2IClient
+├── analysis/         # Chrome trace 归因、逐层激活统计、profiler、报表汇总与趋势绘图
 ├── validate/         # SSIM / PSNR / relL2 指标与 PASS/FAIL 门限
 ├── benchmarks/       # 分项微基准：gemm / prescale / attention / vae / gemm-error
-└── cli/              # probe / bench / validate / profile / matrix / report / cache / microbench
+└── cli/              # infer / serve / probe / bench / validate / profile / matrix / report / cache / microbench
 
-example/              # 6 个渐进式使用案例 + 自定义 preset 模板（见 example/README.md）
+configs/              # V100 推理引擎推荐配置（engine_v100.toml）
+scripts/              # 多步数长周期基准编排脚本（bench_steps.sh：9/36/72/144/200 步）
+Dockerfile            # 锁定 PyTorch 2.8.0+cu128 的 V100 容器部署镜像
+example/              # 8 个渐进式使用案例（含引擎推理、HTTP 服务与自定义 ModelAdapter）
 ```
 
 四层单向依赖：`capability → config → passes → runtime`。Pass 之间不互相调用，均由 `OptimizationSession` 统一编排、降级与回滚。
@@ -233,7 +246,31 @@ example/              # 6 个渐进式使用案例 + 自定义 preset 模板（�
 | `1024×1024` | `noop` (baseline) | 229.17 | 1.00× | 24879 | 1.00× | ±0.29% | 5.18 | 17.60 / 27.30 | 1230 MHz (89%) | 3 |
 | `1024×1024` | **`v100_sm70`** | **42.92** | **5.34×** | **4668** | **5.33×** | **±0.07%** | **0.90** | **14.10 / 17.50** | 1252 MHz (91%) | 3 |
 
-### 3. 对照模型：SDXL-Turbo（`fp16`-native，`1024×1024 / 4 steps`）
+### 3. Z-Image-Turbo 多步数扩展与长周期稳定性（`1024×1024`，`9–200 steps`，`noop` vs `v100_sm70`）
+
+为验证高精度/高步数长周期推理下的性能线性度、显存稳定性与在线预缩放数值稳定性，在同一 V100 上对 **9 / 36 / 72 / 144 / 200 步**进行了完整实测（`--warmup 1 --repeats 3 --gpu-samples 1`）：
+
+![Tesla V100 Multi-Step Scaling](docs/assets/bench_v100_steps_scaling.png)
+
+| Steps | Preset | 端到端 (s) | 端到端加速 | Denoise (s) | 每 Forward (ms) | Forward 加速 | RSD | VAE (s) | 峰值显存 Alloc/Resv (GiB) | SM 时钟 / 温度 | vs bf16 SSIM / PSNR | n |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|
+| 9 | `noop` (baseline) | 229.03 | 1.00× | 223.46 | 24829 | 1.00× | ±0.32% | 5.18 | 17.60 / 27.30 | 1230 MHz (89%) / 58–62 °C | — | 3 |
+| 9 | **`v100_sm70`** | **42.73** | **5.36×** | **41.46** | **4607** | **5.39×** | **±0.20%** | **0.89** | **14.10 / 17.50** | 1305 MHz (95%) / 57–59 °C | 0.9777 / 34.15 dB | 3 |
+| 36 | `noop` (baseline) | 902.40 | 1.00× | 897.21 | 24922 | 1.00× | ±0.00% | 5.18 | 17.60 / 27.30 | 1230 MHz (89%) / 63 °C | — | 3 |
+| 36 | **`v100_sm70`** | **168.95** | **5.34×** | **168.04** | **4668** | **5.34×** | **±0.11%** | **0.90** | **14.10 / 17.50** | 1372 MHz (99%) / 64–65 °C | 0.9700 / 31.52 dB | 3 |
+| 72 | `noop` (baseline) | 1799.43 | 1.00× | 1794.23 | 24920 | 1.00× | ±0.03% | 5.18 | 17.60 / 27.30 | 1297 MHz (94%) / 63 °C | — | 3 |
+| 72 | **`v100_sm70`** | **337.29** | **5.33×** | **336.39** | **4672** | **5.33×** | **±0.04%** | **0.89** | **14.10 / 17.50** | 1252 MHz (91%) / 65 °C | 0.9835 / 33.30 dB | 3 |
+| 144 | `noop` (baseline) | 3593.87 | 1.00× | 3588.68 | 24921 | 1.00× | ±0.01% | 5.18 | 17.60 / 27.30 | 1357 MHz (98%) / 63–64 °C | — | 3 |
+| 144 | **`v100_sm70`** | **675.41** | **5.32×** | **674.50** | **4684** | **5.32×** | **±0.05%** | **0.90** | **14.10 / 17.50** | 1237 MHz (90%) / 66 °C | 0.9941 / 40.77 dB | 3 |
+| 200 | `noop` (baseline) | 5008.49 | 1.00× | 5003.29 | 25016 | 1.00× | ±0.09% | 5.21 | 17.60 / 27.30 | 1267 MHz (92%) / 66–68 °C | — | 3 |
+| 200 | **`v100_sm70`** | **944.08** | **5.31×** | **942.97** | **4715** | **5.31×** | **±0.02%** | **0.91** | **14.10 / 17.50** | 1290 MHz (94%) / 69–70 °C | 0.9929 / 39.49 dB | 3 |
+
+- **加速比高度恒定**：从 9 步扩展至 200 步（22.2× 步数跨度），端到端加速比稳定维持在 **5.36× → 5.31×**；200 步单张生成由 **83.5 min**（`5008.49 s`）降至 **15.7 min**（`944.08 s`），单张节省 **67.7 分钟**。
+- **长程热稳态与低离散度**：200 步连续推理下 GPU 温度最高 `70 °C`（远低于 `85 °C` 温度墙），每 forward 仅微幅变化 `4607 → 4715 ms`（+2.3%），各组 3 轮测量 RSD 仅 **±0.02%–±0.20%**。
+- **显存零增长**：无论 9 步还是 200 步，`v100_sm70` 峰值显存恒定为 `14.10 GiB`（保留 `17.50 GiB`），较 `noop` 保留量 `27.30 GiB` 稳定节省 **9.80 GiB**。
+- **长周期数值无溢出、收敛更贴近基线**：全部步数零 `inf/nan`；在 144–200 步高步数下，优化路径与 `bf16` 基线出图 SSIM 达到 **0.9929–0.9941**（PSNR **39.49–40.77 dB**），验证在线自适应预缩放在超长采样轨迹下无累积漂移。
+
+### 4. 对照模型：SDXL-Turbo（`fp16`-native，`1024×1024 / 4 steps`）
 
 | 模型 | Preset | 启用 Pass | 端到端 (s) | 条件准备 TE (s) | 每 Forward (ms) | 离散度 (RSD) | VAE (s) | 峰值显存 Alloc/Resv (GiB) | SM 时钟 | n |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -262,6 +299,11 @@ volta-t2iopt validate --preset noop --path /path/to/z-image-turbo \
 
 # 4 档 × 3 分辨率 Profile 矩阵（每格独立子进程）
 volta-t2iopt matrix --presets noop s2 s3 v100_sm70 --sizes 512 768 1024 --steps 2
+
+# 9/36/72/144/200 多步数对比基准与趋势图生成（支持断点续跑）
+./scripts/bench_steps.sh
+python -m volta_t2iopt.analysis.plot --mode steps --dir results \
+  --out docs/assets/bench_v100_steps_scaling.png --steps-list 9 36 72 144 200 --tag steps
 ```
 
 ---
@@ -270,7 +312,8 @@ volta-t2iopt matrix --presets noop s2 s3 v100_sm70 --sizes 512 768 1024 --steps 
 
 | 文档 | 内容 |
 |---|---|
-| [`example/README.md`](example/README.md) | 6 个渐进式可运行案例（含零模型权重体验与自定义 `ModelAdapter` 模板） |
+| [`docs/ENGINE.md`](docs/ENGINE.md) | Volta T2I 推理引擎架构、Python SDK、HTTP API 参考与 Docker 部署指南 |
+| [`example/README.md`](example/README.md) | 8 个渐进式可运行案例（含零模型权重引擎体验、HTTP 服务与自定义 `ModelAdapter`） |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | 分层架构、Pass 契约、计时/验收口径，以及新增模型/Pass 指南 |
 | [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md) | 基准测试协议：预热/重复/中位数、GPU 状态留痕与边界说明 |
 | [`docs/EVIDENCE.md`](docs/EVIDENCE.md) | V100 实测记录、选型依据与历史踩坑总结 |
@@ -292,7 +335,7 @@ volta-t2iopt matrix --presets noop s2 s3 v100_sm70 --sizes 512 768 1024 --steps 
 ## 开发与测试
 
 ```bash
-# 运行全量 CPU-only 单元测试（102 个用例）
+# 运行全量 CPU-only 单元测试（118 个用例）
 pytest -v
 
 # 运行单项微基准（需要 CUDA GPU）

@@ -20,18 +20,37 @@
 
 from .capability import Capability, probe
 from .config import OptimizerConfig, PassConfig
+from .engine import (
+    EngineConfig,
+    EngineError,
+    EngineNotLoadedError,
+    GenerationRequest,
+    GenerationResponse,
+    InferenceEngine,
+    InferenceScheduler,
+    PromptEmbedCache,
+    QueueFullError,
+    RequestValidationError,
+    VoltaT2IEngine,
+)
 from .models import ModelAdapter, detect_adapter, get_adapter
 from .runtime.generate import RunResult, generate
 from .runtime.loader import load_optimized, load_pipe
+from .serving import T2IClient, T2IServer
 from .session import OptimizationSession, optimize
 from .validate.gate import GateCriteria, GateResult, check_gate
 from .validate.metrics import rel_l2, ssim
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "Capability", "probe",
     "OptimizerConfig", "PassConfig",
+    "EngineConfig", "EngineError", "EngineNotLoadedError",
+    "GenerationRequest", "GenerationResponse",
+    "InferenceEngine", "InferenceScheduler", "PromptEmbedCache",
+    "QueueFullError", "RequestValidationError", "VoltaT2IEngine",
+    "T2IServer", "T2IClient",
     "ModelAdapter", "detect_adapter", "get_adapter",
     "RunResult", "generate", "load_pipe", "load_optimized",
     "OptimizationSession", "optimize",

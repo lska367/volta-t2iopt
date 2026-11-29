@@ -50,11 +50,29 @@ class ZImageAdapter(ModelAdapter):
         t0 = time.time()
 
         if with_text_encoder:
-            pipe = ZImagePipeline.from_pretrained(root, dtype=model_dtype)
-            pipe = pipe.to(device)
+            from transformers import AutoModel, AutoTokenizer
+
+            transformer = ZImageTransformer2DModel.from_pretrained(
+                root / "transformer", dtype=model_dtype
+            ).to(device)
+            vae = AutoencoderKL.from_pretrained(root / "vae", dtype=decoder_dtype).to(device)
+            scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(root / "scheduler")
+            tokenizer = AutoTokenizer.from_pretrained(root / "tokenizer")
+            text_encoder = AutoModel.from_pretrained(
+                root / "text_encoder", dtype=model_dtype
+            )
+            pipe = ZImagePipeline(
+                scheduler=scheduler,
+                vae=vae,
+                text_encoder=text_encoder,
+                tokenizer=tokenizer,
+                transformer=transformer,
+            )
             pipe.set_progress_bar_config(disable=True)
             if verbose:
-                print(f"[load] {root.name} 整条 pipeline（含 TE）{time.time() - t0:.0f} s", flush=True)
+                alloc = torch.cuda.memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
+                print(f"[load] {root.name} 整条 pipeline（含 TE，分步加载）"
+                      f"{time.time() - t0:.1f} s | 显存 {alloc:.1f} GiB", flush=True)
             return pipe
 
         transformer = ZImageTransformer2DModel.from_pretrained(root / "transformer", dtype=model_dtype)
@@ -83,20 +101,28 @@ class ZImageAdapter(ModelAdapter):
         return GenerationConditions(prompt=prompt, tensors=list(feats))
 
     def run(self, pipe, conditions: GenerationConditions, *, size: int, steps: int,
-            seed: int = 0, output_type: str = "pil", callback=None) -> list:
+            seed: int = 0, output_type: str = "pil", callback=None,
+            width: int | None = None, height: int | None = None,
+            guidance_scale: float | None = None, num_images: int = 1) -> list:
         dev = self.pipe_device(pipe)
         tensors = [t.to(dev) if t.device != dev else t for t in conditions.tensors]
-        out = pipe(
+        w = int(width or size)
+        h = int(height or size)
+        gs = self.default_guidance if guidance_scale is None else float(guidance_scale)
+        kwargs: dict[str, Any] = dict(
             prompt=None,
             prompt_embeds=tensors,
-            height=size,
-            width=size,
+            height=h,
+            width=w,
             num_inference_steps=steps,
-            guidance_scale=self.default_guidance,
+            guidance_scale=gs,
             generator=torch.Generator(dev).manual_seed(seed),
             output_type=output_type,
             callback_on_step_end=callback,
             return_dict=False,
         )
+        if num_images > 1:
+            kwargs["num_images_per_prompt"] = int(num_images)
+        out = pipe(**kwargs)
         images = out[0] if isinstance(out, (tuple, list)) else out
         return list(images) if isinstance(images, (list, tuple)) else [images]

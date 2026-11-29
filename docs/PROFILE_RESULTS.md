@@ -193,6 +193,8 @@ sm_70 上 flash / cudnn 都不可用，mem-efficient 的 cutlass 内核**只有 
 
 端到端：**42.48 s** = 去噪 41.46 s（9 × 4607 ms） + VAE 1.02 s，峰值显存 14.1 GiB。
 
+> **长步数扩展验证（2026-11-29）**：使用 `scripts/bench_steps.sh` 在同一 V100 上扩展测算至 `9 / 36 / 72 / 144 / 200` 步（`1024²`，`warmup=1, repeats=3`），`v100_sm70` 的每 forward 耗时稳定在 `4607 → 4715 ms`（RSD `≤ 0.20%`），端到端维持 `5.36× → 5.31×` 加速且峰值显存恒定 `14.10 / 17.50 GiB`、零 `inf/nan`。详见 [README](../README.md#3-z-image-turbo-多步数扩展与长周期稳定性102410249200-stepsnoop-vs-v100_sm70) 与 [基准协议](BENCHMARKING.md)。
+
 ---
 
 ## 6. 结论：瓶颈迁移与剩余余量

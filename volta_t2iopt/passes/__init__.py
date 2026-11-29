@@ -15,6 +15,7 @@ from .base import Context, Pass, PatchReport, get_pass, order_passes, register
 from .hybrid_linear import HybridLinearPass  # noqa: E402,F401
 from .attn_fp16 import AttentionFp16Pass  # noqa: E402,F401
 from .decoder_fp16 import DecoderFp16Pass  # noqa: E402,F401
+from .vae_memory import VaeMemoryPass  # noqa: E402,F401
 
 __all__ = ["Context", "Pass", "PatchReport", "get_pass", "order_passes", "register",
-           "HybridLinearPass", "AttentionFp16Pass", "DecoderFp16Pass"]
+           "HybridLinearPass", "AttentionFp16Pass", "DecoderFp16Pass", "VaeMemoryPass"]

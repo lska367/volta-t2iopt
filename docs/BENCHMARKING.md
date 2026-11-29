@@ -20,13 +20,19 @@ volta-t2iopt bench --compare noop v100_sm70 --size 1024 --steps 9 --markdown
 # 3. 多分辨率批量 A/B 对比
 volta-t2iopt bench --compare noop v100_sm70 --sizes 512 768 1024 --steps 9 --markdown
 
-# 4. 性能回归门限（超出阈值即以非 0 状态码退出）
+# 4. 多步数批量测算（支持断点续跑 --skip-existing 与预览 --dry-run）
+volta-t2iopt bench --compare noop v100_sm70 --size 1024 --steps-list 9 36 72 144 200 --skip-existing --markdown
+volta-t2iopt bench --preset v100_sm70 --size 1024 --steps-list 9 36 72 144 200 --dry-run
+scripts/bench_steps.sh --dry-run     # 预览 9/36/72/144/200 步完整编排脚本
+
+# 5. 性能回归门限（超出阈值即以非 0 状态码退出）
 volta-t2iopt bench --preset v100_sm70 --assert-max-ms-per-fwd 4700
 volta-t2iopt bench --compare noop v100_sm70 --assert-min-speedup 5.0
 
-# 5. 汇总已落盘结果
+# 6. 汇总已落盘结果
 volta-t2iopt report                 # 端到端总表
 volta-t2iopt report --compare       # 同分辨率、同步数的 A/B 加速表
+volta-t2iopt report --by-steps --markdown   # 按分辨率汇总多步数（9/36/72/144/200）对照表
 ```
 
 ---
@@ -94,10 +100,40 @@ z-image-turbo | preset v100_sm70 | 1024px / 9 step | warmup 1 + repeats 3
 
 ---
 
+## 多步数长周期基准（`9 / 36 / 72 / 144 / 200 steps`）
+
+长周期采样测试用于验证：**跨步数缩放线性度、长程热稳态（是否存在降频）、显存分配器稳定性（是否随步数泄漏）与在线预缩放数值稳健性**。
+
+- **断点续跑（`--skip-existing`）**：开启后跳过已存在且有效的单组 JSON（要求 `kind == "bench"`、`img_nan == False`、`n >= repeats`、`ms_per_fwd > 0` 且所有 `assertions` 通过），未跑完中断后可直接续跑；加 `--dry-run` 可预览全部子进程命令而不加载模型。
+- **编排脚本 [`scripts/bench_steps.sh`](../scripts/bench_steps.sh)**：默认每轮采样 GPU 状态（`--gpu-samples 1`），运行结束后自动产出：
+  - 单组原始 JSON 与出图：`results/bench_<model>_<preset>_<size>_<steps>step_<tag>.{json,png}`
+  - 单步 A/B 对比 JSON：`results/compare_<model>_<size>_<steps>step_<tag>.json`
+  - 多步数总汇总 JSON：`results/compare_steps_<model>_<size>_<tag>.json`（单档 sweep 为 `bench_steps_*.json`）
+  - 扁平化绘图 CSV 与 Markdown 汇总：`results/bench_steps_data_<model>_<tag>.csv`、`results/bench_steps_report_<model>_<tag>.md`
+  - 多步数趋势图与运行日志：`results/bench_steps_<model>_<size>_<tag>.png`、`results/logs/`
+
+### V100 实测结果（`z-image-turbo`，`1024×1024`，`warmup=1, repeats=3`）
+
+![Multi-Step Scaling](assets/bench_v100_steps_scaling.png)
+
+| Steps | Preset | 端到端 (s) | 端到端加速 | 每 Forward (ms) | RSD | 峰值显存 Alloc/Resv (GiB) | SM 时钟 / 温度 | vs bf16 SSIM |
+|---:|---|---:|---:|---:|---:|---|---|---:|
+| 9 | `noop` / `v100_sm70` | 229.03 / **42.73** | **5.36×** | 24829 / **4607** | ±0.32% / ±0.20% | 17.60/27.30 → **14.10/17.50** | 89%/58–62°C · **95%/57–59°C** | 0.9777 |
+| 36 | `noop` / `v100_sm70` | 902.40 / **168.95** | **5.34×** | 24922 / **4668** | ±0.00% / ±0.11% | 17.60/27.30 → **14.10/17.50** | 89%/63°C · **99%/64–65°C** | 0.9700 |
+| 72 | `noop` / `v100_sm70` | 1799.43 / **337.29** | **5.33×** | 24920 / **4672** | ±0.03% / ±0.04% | 17.60/27.30 → **14.10/17.50** | 94%/63°C · **91%/65°C** | 0.9835 |
+| 144 | `noop` / `v100_sm70` | 3593.87 / **675.41** | **5.32×** | 24921 / **4684** | ±0.01% / ±0.05% | 17.60/27.30 → **14.10/17.50** | 98%/63–64°C · **90%/66°C** | 0.9941 |
+| 200 | `noop` / `v100_sm70` | 5008.49 / **944.08** | **5.31×** | 25016 / **4715** | ±0.09% / ±0.02% | 17.60/27.30 → **14.10/17.50** | 92%/66–68°C · **94%/69–70°C** | 0.9929 |
+
+实测显示：在长达 15.5 小时的连续测算中，全部组别 `rsd_pct <= 0.32%`、GPU 最高温度 `70 °C`（未触及 `85 °C` 温度墙）、SM 时钟保持 `89%–99%`，显存占用不随步数增加。
+
+---
+
 ## 已知边界
 
 - **单 Prompt / 单 Seed 测速**：`bench` 专注性能回归，不执行多 Prompt 画质矩阵；画质验收由 `validate --fp32-ref` 负责，固定 5 条标准 Prompt 定义见 [`volta_t2iopt/prompts.py`](../volta_t2iopt/prompts.py)。
 - **离散点采样**：时钟/功耗仅在轮间采集，不塞入逐 step 热路径（避免 50–100 ms 的 `nvidia-smi` 调用污染计时）。
 - **单卡范围**：当前仅在单卡环境验证，多卡或 MPS 需按 rank 分别落盘汇总。
 - **`--compare` 子进程隔离**：每档独立子进程，总耗时为各档之和，不支持嵌套 `--compare`。
+- **汇总文件自动隔离**：`compare`、`compare_steps`、`bench_steps` 汇总 JSON 与逐行 `bench` 产物通过 `kind` 字段严格区分，`volta-t2iopt report` 不会重复统计。
+- **长步数耗时参考**：V100 `1024²`（`warmup=1 + repeats=3`）跑完 `9/36/72/144/200` 全套时，`v100_sm70` 约 `2.4 h`、`noop` 基线约 `12.8 h`，建议配合 `--skip-existing` 后台运行。
 - **历史产物兼容**：落盘 JSON 通过 `kind` 字段区分 `bench` / `validate` / `profile`；早期脚本时代无 `kind` 字段的产物在报表中标注为 `legacy` 并按字段形状兜底解析。

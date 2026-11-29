@@ -1,0 +1,29 @@
+# Tesla V100 (sm_70, 32GB) 推荐推理引擎配置
+# 启动命令：
+#   volta-t2iopt serve --config configs/engine_v100.toml --port 8000
+#   volta-t2iopt infer --config configs/engine_v100.toml -p portrait -o out.png
+
+[engine]
+model = "z-image-turbo"
+preset = "auto"                # 在 sm_70 上自动展开为 hybrid_linear + attn_fp16 + decoder_fp16
+device = "cuda"
+
+# 显存策略（32GB V100 兼顾任意 Prompt 与 1024² 生成）：
+# - 仅使用离线缓存的固定 Prompt 时，保持 with_text_encoder = false, offload_text_encoder = false
+# - 需要支持任意用户输入 Prompt 时，开启 offload_text_encoder = true（7.5GB TE 驻留 CPU，未命中缓存时按需换入 GPU）
+with_text_encoder = false
+offload_text_encoder = false
+use_disk_embed_cache = true
+prompt_cache_size = 128
+
+# 高分辨率或大 batch 可开启 VAE 显存优化
+enable_vae_slicing = true
+enable_vae_tiling = false
+
+# 预热与调度背压
+warmup_on_load = true
+warmup_size = 512
+warmup_steps = 1
+max_queue_size = 32
+auto_empty_cache = false
+verbose = true
