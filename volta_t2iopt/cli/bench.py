@@ -194,6 +194,7 @@ def _run_single(args) -> int:
 
     t_load = time.perf_counter()
     pipe, sess = load_optimized(args.model, preset=args.preset, path=args.path,
+                                model_dtype=getattr(args, "model_dtype", None),
                                 measure=args.measure, verbose=not args.quiet)
     load_s = time.perf_counter() - t_load
     if not args.quiet:

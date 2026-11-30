@@ -21,6 +21,7 @@ def run(args) -> int:
         print("--steps 至少 2（要对比 profiler 与干净墙钟）")
         return 2
     pipe, sess = load_optimized(args.model, preset=args.preset, path=args.path,
+                                model_dtype=getattr(args, "model_dtype", None),
                                 measure=args.measure, verbose=not args.quiet)
     print(sess.summary())
     rep = profile_run(pipe, sess.adapter, prompt=args.prompt,

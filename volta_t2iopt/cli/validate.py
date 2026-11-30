@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ..config import preset_label
+from ..config import dtype_name, preset_label
 from ..paths import results_root
 from ..runtime.generate import generate
 from ..runtime.loader import load_optimized
@@ -21,6 +21,7 @@ def add_parser(sub, name: str = "validate") -> None:
 
 def run(args) -> int:
     pipe, sess = load_optimized(args.model, preset=args.preset, path=args.path,
+                                model_dtype=args.model_dtype,
                                 measure=args.measure, verbose=not args.quiet)
     print(sess.summary())
     size = args.size or sess.adapter.default_size
@@ -32,6 +33,8 @@ def run(args) -> int:
                    runs=args.runs, warmup=args.warmup,
                    verbose=not args.quiet,
                    extra_meta=dict(kind="validate", preset=args.preset,
+                                   model_dtype=dtype_name(sess.model_dtype),
+                                   decoder_dtype=dtype_name(sess.config.effective_decoder_dtype()),
                                    passes=[r.line() for r in sess.reports]))
     stem_path = res.files.get("json", stem).replace(".json", "")
 

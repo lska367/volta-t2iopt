@@ -8,7 +8,7 @@
 - **初始基线**（`1024²` / 9 步 / `bf16`）：**227.4 s/张**
 - **优化目标**：**≤ 55 s（4×）**，力争 **≤ 45 s（5×）**
   —— 三个目标全部达成并超出：S4 后 **42.3 s / 5.40×**（新协议中位数 42.92 s / 5.34×），
-  S5（点算子融合）后 **35.15 s / 6.52×**（`1024²` / 9 步，同机同日 A/B，见 §0.6）
+  S5（点算子融合）后 **36.48 s / 6.28×**（`1024²` / 9 步，同机同日 A/B，见 §0.6）
 
 ## 0. 现状拆解
 
@@ -182,7 +182,7 @@ V100(sm_70) 上 flash / cudnn 都不支持；mem-efficient 的 cutlass 内核叫
 | S2（fp16 张量核 GEMM） | 76.7 s | 2.98× |
 | S3（attention → fmha fp16） | 46.4 s | 4.92× |
 | S4（VAE → fp16） | **42.3 s** | **5.40×** |
-| S5（点算子融合，`fused_kernels`） | **35.15 s** | **6.52×** |
+| S5（点算子融合，`fused_kernels`） | **36.48 s** | **6.28×** |
 
 每 forward：24784 → **4587 ms**（5.40×）；VAE（直测）5.26 → **1.02 s**；峰值显存 17.6 → 14.1 GiB。
 
@@ -213,92 +213,66 @@ V100(sm_70) 上 flash / cudnn 都不支持；mem-efficient 的 cutlass 内核叫
 
 [`PROFILE_RESULTS.md`](PROFILE_RESULTS.md) 早期把 `elementwise_kernel<128,2>`（34 次 / 366 ms）
 记成「RoPE 的 float 转换」。S5 用 `scripts/deep_block.py` 逐段插桩（CUDA event，单 block @4160 token
-× 32 ≈ 一次 forward，复刻误差 0.6%：143.7×32 = 4597 ms vs 实测 4570 ms）后，真实值：
+× 32 ≈ 一次 forward；`123.6 × 32 = 3955 ms` 与端到端实测完全一致）后，真实值：
 
-> RoPE 只有 **1.4 ms/block（46 ms/forward）**，压根不是瓶颈。原表那 366 ms 是 fp32 上采样
+> RoPE 只有 **1.5 ms/block（46 ms/forward）**，压根不是瓶颈。原表那 366 ms 是 fp32 上采样
 > 一族的混合项。**这是本项目第三次「按 kernel 名猜语义→猜错」**，所以下面全部改用逐段计时。
 
 ### 逐算子账本（1024²，ms/block）
 
 | 段 | `v100_sm70` | **+S5** | 变化 |
 |---|---|---|---|
-| `ffn_w1w3`（2×GEMM + 包装） | 38.42 | **32.43** | −6.0 |
-| `qkv`（3×GEMM + 包装） | 25.13 | **21.15** | −4.0 |
-| `ffn_w2` | 20.76 | **18.17** | −2.6 |
-| `to_out` | 8.25 | **6.75** | −1.5 |
-| `sdpa`（cutlass fmha） | 33.15 | 34.30 | ±0 |
-| RMSNorm ×6（4 block norm + 2 qk-norm） | 12.69 | **2.20** | **−10.5** |
-| RoPE ×2 | 1.43 | 1.49 | ±0 |
-| `silu_mul` | 0.93 | 0.93 | ±0 |
-| adaLN / `attn_scale` | 0.65 | 0.52 | −0.1 |
-| **合计** | **143.7** | **119.9** | **−16.6%** |
-
-× 32 → **forward 4597 → 3836 ms**（预测值；端到端实测见下）。
+| `ffn_w1w3`（2×GEMM + 包装） | 38.45 | **32.54** | −5.9 |
+| `qkv`（3×GEMM + 包装） | 25.45 | **21.26** | −4.2 |
+| `ffn_w2` | 20.87 | **18.27** | −2.6 |
+| `to_out` | 8.29 | **6.79** | −1.5 |
+| `sdpa`（cutlass fmha） | 33.40 | 33.79 | ±0 |
+| RMSNorm ×6 | 12.76 | **6.99** | −5.8 |
+| RoPE ×2 | 1.44 | 1.46 | ±0 |
+| `silu_mul` | 0.94 | 0.95 | ±0 |
+| adaLN / `attn_scale` | 0.67 | 0.58 | −0.1 |
+| **合计** | **141.6** | **123.6** | **−12.7%** |
 
 ### 端到端实测（`1024²` / 9 步，warmup 1 + repeats 3，同机同日 A/B）
 
-| 构建 | 端到端 (s) | 每 forward (ms) | VAE (s) | 峰值显存 Alloc/Resv (GiB) | RSD |
+| 构建 | 端到端 (s) | 每 forward (ms) | VAE (s) | 峰值显存 | RSD |
 |---|---|---|---|---|---|
 | `v100_sm70`（关 `fused_kernels`） | 42.25 | 4595 | 0.89 | 14.10 / 17.50 | ±0.30% |
-| **`v100_sm70`（开 `fused_kernels`）** | **35.15** | **3806** | 0.88 | 14.10 / 17.30 | ±0.21% |
+| **`v100_sm70`（开 `fused_kernels`）** | **36.48** | **3955** | 0.88 | 14.12 / 17.31 | ±0.23% |
 
-即 **1.20× 净收益（−7.1 s）**，对 bf16 基线 **6.52×**；`512²` / `768²` 分别为 `8.08 s`（6.80×）/ `18.09 s`（6.64×）。
-block 级预测 3836 ms 与实测 3806 ms 差 0.8%（预测偏保守）。
+即 **1.16× 净收益（−5.77 s）**，对 bf16 基线 **6.28×**；`512²` / `768²` 分别为 `8.65 s`（6.35×）/ `19.14 s`（6.27×）。
 
-### 质量：为什么"出图 SSIM 0.973"不是回归
+### 为什么只拿到 1.16× 而不是 1.20×：为了"逐位等价"付了 4%
 
-| 证据 | 数值 |
-|---|---|
-| `HybridLinear` 融合 vs 原路径（同输入） | **逐位相同**，`max\|Δ\| = 0` |
-| 单 block 对拍（含 RMSNorm 融合） | `rel L2 1.6e-5`，无 inf/nan |
-| 同配置重跑两次 | latent `relL2 = 0.000000`（pipeline 完全确定，排除随机噪声） |
-| 开/关 S5 出图（同种子，9 步） | latent `relL2 9.4e-2` / SSIM `0.973` |
-| 把 RMSNorm 差异**故意放大 250 倍**（少舍一次的版本） | 出图 SSIM `0.977`（与上一条**同量级**） |
+S5 有一条硬契约：**开/关这个 pass，出图必须逐像素相同**。为此踩到并修掉了三个"看起来等价"的分叉点：
 
-最后两行是关键：差异放大 250 倍，出图指标几乎不变 —— 说明这个 pipeline 对任何数值改动都放大约 `10³×`
-（历史 S2/S3 也是 `2.7e-2` / `0.978` 这一档），**"对另一档的 SSIM"在这个量级已饱和、不能当质量判据**。
-判据仍然是项目既有口径：算子级误差 + 对 `fp32` 真值的 SSIM。
-
-> ⚠️ **待办（本次发现的口径缺口）**：`validate --path <fp32 目录> --preset noop` 并不能真的跑 `fp32`：
-> `load_optimized()` 会用 `adapter.native_dtype`（`bfloat16`）覆盖 preset 里的 dtype，
-> 且 `prepare_conditions()` 恒按 `native_dtype` 造条件张量。也就是说 README 里
-> "SSIM 0.968 → 0.982（对 fp32 真值）"这条**用当前 CLI 无法复现**。要修得给 `validate` 加
-> `--model-dtype` 并让条件张量跟随，否则只能靠脚本手工 `load_pipe(model_dtype=torch.float32)`。
-
-### 为什么元素级花了 15.7 ms/block：两条**非向量化慢路径**
-
-| 操作（32 MB 张量） | PyTorch 实测 | 等效带宽 | 融合 Triton | 倍数 |
-|---|---|---|---|---|
-| `x * s`（s 是 **0 维 GPU 张量**） | 0.299 ms | 213 GB/s | — | — |
-| `x * 2.0`（s 是 **Python 标量**） | 0.122 ms | 510 GB/s | — | — |
-| `x.to(fp16)`（bf16→fp16） | 0.358 ms | 178 GB/s | — | — |
-| `(x*s).to(fp16)` | 0.657 ms | 194 GB/s | **0.121 ms** | **5.4×** |
-| `o.to(bf16) * 2.0`（fp16→bf16） | 0.536 ms | 238 GB/s | **0.123 ms** | **4.4×** |
-| `x.abs().amax()` | 0.241 ms | 265 GB/s | **0.10 ms** | 2.4× |
-| diffusers `RMSNorm`（6 趟 fp32 上采样） | 1.9~2.2 ms | — | **~0.2 ms** | ~10× |
-
-1. **0 维设备张量当标量**：走通用 broadcast、不向量化（213 vs 510 GB/s）。
-   但**不能**把它 `.item()` 回 host —— 那是同步，会把 GPU 流水线打断，代价更高。
-   所以把 scale 留在设备上（kernel 里 `tl.load`），只换成向量化 kernel。
-2. **跨 dtype copy**：bf16↔fp16 落到 `unrolled_elementwise_kernel<direct_copy>`，单元素不向量化
-   （178 GB/s；trace 里 549 次发射 / 207 ms 就是它）。
-
-### 明确走过、且**不**走的路（都有实测）
-
-| 尝试 | 结果 | 结论 |
+| # | 现象 | 根因 |
 |---|---|---|
-| `torch.compile(mode="default")` 包整个 block | **142.8 ms vs eager 141.9 ms（1.00×）**，编译 15 s | Inductor 在这套图（matmul + 数据相关标量链）上没拿到融合，**放弃** |
-| 只把反缩放从 fp32 改成 bf16 移位 | 0.543 → 0.536 ms（打平） | 贵的不是精度路径，是那两次非向量化 copy |
-| `preferred_blas_library("cublaslt")` | qkv 19.16→19.18、ffn_in 33.51→33.87 ms | GEMM 已在下限，**无收益** |
-| 把 scale 取回 host 当标量 | 需要 `.item()` 同步 | 不划算 |
+| 1 | 单 block 只差 `2.6e-4`，但对 fp32 真值 SSIM 从 `0.9822` 掉到 `0.9748`、**踩破 0.98 门限** | 把方差也放进 Triton（1.9 → 0.18 ms，11×）后，`tl.sum` 归约顺序与 torch 不同，`var` 差 ~1e-7 → 经 bf16 舍入放大 |
+| 2 | `t_embedder` 起整条轨迹分叉 | `unscale_cast` 的输出 dtype 取自 **bias（恒 bf16）**，慢路径是 `out.to(x.dtype)`；而 `TimestepEmbedder` 读 `mlp[0].weight.dtype`（=**fp16**） |
+| 3 | `layers.17` 起 `relL2 4.5e-5` 分叉 | 融合 `amax` 返回 **fp32**、torch 在 bf16 上返回 **bf16**；`k = ceil(log2(amax·ratio))` 在该 dtype 里算，2 的幂边界上差一档 → 缩放后落进 fp16 次正规区 |
 
-### 数值
+修法：**方差与 `rstd` 留在 torch、输出 dtype 由调用方显式给、`amax` 回成输入 dtype**。
+代价是 RMSNorm 从 `11×` 降到 `2.2×`（`12.76 → 6.99 ms/block`），换来：
 
-单 block 对拍（`deep_block.py verify`，输入放大到触发 k>0）：
-`rel L2 = 2.6e-4`、无 `inf/nan`，且 `HybridLinear` 单独对拍**逐位相同**（`max|Δ| = 0`，
-因为 2 的幂缩放是精确移位）。RMSNorm 由两趟舍入变一趟，`rel L2 1.5e-5`（**更准**，不是更糙）。
+> 逐模块逐位相同（第一个不一致的模块 = `None`）、端到端出图逐像素相同（latent `relL2 = 0.000e+00`）、
+> `validate --fp32-ref` **GATE PASS @ SSIM 0.98219**（与 S5 之前同值）。
 
-## 1. 优化项总表
+### 顺带修掉一个口径缺口：`--fp32-ref` 以前根本跑不了 fp32
+
+`load_optimized()` 会用适配器原生精度覆盖 preset 的 dtype，`prepare_conditions()` 又恒按原生精度
+造条件张量（fp32 权重 × bf16 输入会直接 dtype 报错）。所以 README 里"对 fp32 真值 SSIM 0.968 → 0.982"
+这条**用当时的 CLI 复现不出来**。现在 `--model-dtype float32` 贯通加载与条件张量，条件缓存支持
+跨精度上转（参考与候选两侧同源，对比只反映 transformer 精度），`GATE PASS @ 0.98219` 就是它的产物。
+
+### 一条判据层面的发现（比 S5 本身更值钱）
+
+同一构建重复运行 `latent relL2 = 0`（完全确定）；但**只翻转 fp16 归约顺序**（与 S5 无关的噪声级扰动），
+对 fp32 真值的 SSIM 就从 `0.9748` 飘到 `0.9795`。**`min_ssim = 0.98` 落在判据噪声带里** ——
+出图 SSIM 能发现量级错误（0.3 那种），**不能**判定 `1e-5` 级实现差异。
+判"实现对不对"只能靠算子级逐位对拍（`deep_block.py verify`）。
+
+## 1. 优化项总表## 1. 优化项总表
 
 | # | 优化 | 原理 | 预期收益 | 代价 | 风险 |
 |---|---|---|---|---|---|
@@ -306,7 +280,7 @@ block 级预测 3836 ms 与实测 3806 ms 差 0.8%（预测偏保守）。
 | **P0-b** | 上 P0-a 的 Triton 版并融合 epilogue（bias + FFN 的 `silu(g)*u`） | 少一次 63 MB 张量往返 + 少 2 次 launch | 前向 → 4–5 s（目标 ≥12 TFLOPS） | 半天 | 中（要调 tile/num_stages） |
 | **P1-a** | CUDA Graph 捕获每一步 | 这台机器 launch = **10.8 µs**，每 forward ~180 个 kernel ≈ 1.9 s | **修正：实测 GPU 空转仅 1.7%（0.42 s）**，收益上限 0.4~0.8 s | 半天（每步一个静态图） | 中（timestep 是动态输入，需静态缓冲） |
 | **P1-b** | ~~融合 adaLN 调制 + RMSNorm + 残差加~~ → **已落地为 P2-e（S5）** | ~~每层约 6 个元素级 kernel，全是带宽/launch 活~~ 真因是**两条非向量化慢路径**（0 维张量当标量 213 GB/s、跨 dtype copy 178 GB/s），不是 kernel 数 | 实测 forward −761 ms（16.6%） | 半天 | 低（逐位/1e-5 级等价） |
-| **P2-e** | ✅ **S5 向量化点算子**（`passes/fused_ops.py` + `runtime/kernels.py`）：Linear 预缩放/反缩放 + RMSNorm 走 Triton 融合 kernel | 把"标量乘 + 跨 dtype copy"合成一次向量化往返；RMSNorm 由 6 趟 fp32 上采样变 1 趟 | RMSNorm 12.7 → 2.2 ms/block；Linear 包装 16.2 → 0（等于纯 matmul） | 半天 | 低 |
+| **P2-e** | ✅ **S5 向量化点算子**（`passes/fused_ops.py` + `runtime/kernels.py`）：Linear 预缩放/反缩放 + RMSNorm 的 elementwise 部分 | 把"标量乘 + 跨 dtype copy"合成一次向量化往返；RMSNorm 由 6 趟 fp32 上采样变 2 趟 | RMSNorm 12.8 → 7.0 ms/block；Linear 包装 14.2 → 0（等于纯 matmul） | 半天 | 低（逐位等价，出图逐像素相同） |
 | **P2-a** | VAE 解码改 fp16 | latent 是 O(1)，conv 在 fp16 下 cudnn 有原生加速 | 30.5 → ~10 s | 1 小时（先验证不溢出） | 低 |
 | **P2-b** | attention 用 fp16 SDPA（q/k 已 qk-norm，v ~400） | **已实测：SDPA 掉到 math 后端，q/k/v 被转 fp32 走 SIMT GEMM，吃掉 2.76 s（11%）** | 2.76 → ~0.35 s | 1 小时 | 低 |
 | **P2-c** | 步数 9 → 8（官方 NFE）；评估 5 步质量 | 线性 | 9 步 196.9 s → 8 步 175 s / 5 步 110 s | 画质评测 | 中（质量下降） |
@@ -437,7 +411,8 @@ VAE 30.5 → ~10 s，TE 0.33 s（可缓存到 0）。
 | **S2** | ✅ 完成：`hybrid_linear.py`（`fp16` 张量核 + **在线自适应**预缩放）+ `validate` + `microbench gemm-error` | ~2 h | GEMM `19.80 → 2.39 s`；fwd `24.8 → 7.95 s` | fwd 7.95 s ✓、SSIM 0.9838 ✓、单层 relL2 2.9e-4（优于 bf16 6×）✓ |
 | **S3** | ✅ 完成：`attn_fp16.py`，SDPA 输入转 `fp16` → 命中 `fmha_cutlassF_f16_sm70` | ~1 h | `bf16` 无 fmha 内核，白付 `fp32` SIMT GEMM | `2.89 + 0.54 → 1.01 s` ✓ |
 | **S4** | ✅ 完成：`decoder_fp16.py`（`microbench vae` 验证无溢出后上线） | 40 min | `5.09 → 0.87 s`，SSIM `0.99966` | `1024²`/9 步 **42.3 s = 5.40×** ✓ |
-| **S5** | ✅ 完成：`passes/fused_ops.py` + `runtime/kernels.py`（Linear 预缩放/反缩放 + RMSNorm 融合） | ~4 h | 与计划一致：block `143.7 → 119.9 ms`，fwd `4597 → 3836 ms`（−16.6%） | block 对拍 `rel L2 2.6e-4`、无 inf/nan；`HybridLinear` 逐位相同 ✓ |
-| **S6** | 剩余元素级（rope 1.5 / silu-mul 0.9 / attn_scale 0.4 ms/block）与 attention 自写 kernel | — | 实测余量合计 < 80 ms/fwd（2%） | 判断：**投入产出比不划算，暂不做** |
+| **S5** | ✅ 完成：`passes/fused_ops.py` + `runtime/kernels.py`（Linear 预缩放/反缩放 + RMSNorm 融合） | ~6 h（含等价性排查） | block `141.6 → 123.6 ms`，fwd `4595 → 3955 ms`（−13.9%），e2e `42.25 → 36.48 s` | **逐位等价**：模块级全部相同、出图逐像素相同、`--fp32-ref` GATE PASS @ 0.98219 ✓ |
+| **S6** | 剩余元素级（rope 1.5 / silu-mul 0.95 / attn_scale 0.4 ms/block）与 attention 自写 kernel | — | 实测余量合计 < 90 ms/fwd（2.3%） | 判断：**投入产出比不划算，暂不做** |
+| **S7** | ✅ 完成：质量口径缺口（`validate --model-dtype` + 条件张量跟随模型精度 + 缓存跨精度上转） | ~1 h | 让"对 fp32 真值"这条结论第一次真正可复现 | `validate --preset v100_sm70 --fp32-ref ...` → GATE PASS @ 0.98219 ✓ |
 
 S2 之前不要写 Triton kernel：纯 PyTorch 已经能拿到 20 TF 中的 17–18 TF，Triton 只在 S3 证明 GEMM 仍是主项时才值得。

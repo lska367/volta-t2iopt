@@ -192,7 +192,7 @@ sm_70 上 flash / cudnn 都不可用，mem-efficient 的 cutlass 内核**只有 
 但**时间不受影响** —— 自适应预缩放每次现场定 k，不改变 kernel 形状。
 
 端到端：**42.48 s** = 去噪 41.46 s（9 × 4607 ms） + VAE 1.02 s，峰值显存 14.1 GiB。
-（加入 S5 点算子融合后为 **35.15 s** = 9 × 3806 ms + VAE 0.88 s，见 [§8.1](#81-端到端验证1024--9-步同机同日-ab)。）
+（加入 S5 点算子融合后为 **36.48 s** = 9 × 3955 ms + VAE 0.88 s，见 [§8.1](#81-端到端验证1024--9-步同机同日-ab)。）
 
 > **长步数扩展验证（2026-11-29）**：使用 `scripts/bench_steps.sh` 在同一 V100 上扩展测算至 `9 / 36 / 72 / 144 / 200` 步（`1024²`，`warmup=1, repeats=3`），`v100_sm70` 的每 forward 耗时稳定在 `4607 → 4715 ms`（RSD `≤ 0.20%`），端到端维持 `5.36× → 5.31×` 加速且峰值显存恒定 `14.10 / 17.50 GiB`、零 `inf/nan`。详见 [README](../README.md#3-z-image-turbo-多步数扩展与长周期稳定性102410249200-stepsnoop-vs-v100_sm70) 与 [基准协议](BENCHMARKING.md)。
 
@@ -250,75 +250,117 @@ volta-t2iopt validate --preset v100_sm70 --size 1024 --steps 9 --tag opt \
 （`layers.0` 的真实权重、4096 图 token + 64 cap token 的真实形状），把 block forward 逐段插桩计时。
 
 **可外推性已验证**：单 block @4160 token 的耗时 × 32 ≈ 一次 forward
-（复刻 143.7 × 32 = 4597 ms vs 历史实测 4570 ms，误差 0.6%）。
+（`123.6 × 32 = 3955 ms`，与端到端实测的 `3955 ms` 完全一致；bf16 侧 `769.5 × 32 = 24625` vs 实测 `24879`，误差 1%）。
 
 ### 逐段账本（1024²，ms/block，×32 = ms/forward）
 
 | 段 | bf16 基线 | `s2`（只换 GEMM） | `v100_sm70` | **`v100_sm70` + S5** |
 |---|---|---|---|---|
-| `ffn_w1w3`（2 GEMM + 包装） | 273.55 | 39.62 | 38.42 | **32.43** |
-| `qkv`（3 GEMM + 包装） | 153.55 | 25.09 | 25.13 | **21.15** |
-| `ffn_w2` | 137.01 | 20.86 | 20.76 | **18.17** |
-| `to_out` | 56.84 | 9.09 | 8.25 | **6.75** |
-| `sdpa` | 133.31 | 136.50 | 33.15 | 34.30 |
-| RMSNorm ×6 | 7.60 | 8.19 | 12.69 | **2.20** |
-| `rope` ×2 | 1.33 | 1.44 | 1.43 | 1.49 |
-| `silu_mul` | 0.95 | 1.02 | 0.93 | 0.93 |
-| 其他（adaLN / `attn_scale`） | 0.43 | 0.66 | 0.65 | 0.52 |
-| **合计** | **764.2** | **249.4** | **143.7** | **119.9** |
+| `ffn_w1w3`（2 GEMM + 包装） | 272.92 | 39.48 | 38.45 | **32.54** |
+| `qkv`（3 GEMM + 包装） | 154.50 | 25.31 | 25.45 | **21.26** |
+| `ffn_w2` | 138.53 | 21.11 | 20.87 | **18.27** |
+| `to_out` | 57.26 | 9.07 | 8.29 | **6.79** |
+| `sdpa` | 132.91 | 136.96 | 33.40 | 33.79 |
+| RMSNorm ×6（4 block norm + 2 qk-norm） | 7.60 | 8.21 | 12.76 | **6.99** |
+| `rope` ×2 | 1.33 | 1.46 | 1.44 | 1.46 |
+| `silu_mul` | 0.94 | 1.02 | 0.94 | 0.95 |
+| adaLN / `attn_scale` | 0.45 | 0.67 | 0.67 | 0.58 |
+| **合计** | **769.5** | **246.6** | **141.6** | **123.6** |
 
 三点必须记住：
 
-1. **`sdpa` 之前的 `bf16` 列里，attention 贵在 math 后端**（133 ms），而 `s2` 列反而更高（136.5）
+1. **`sdpa` 之前的 `bf16` 列里，attention 贵在 math 后端**（132.9 ms），而 `s2` 列反而更高（137.0）
    —— 因为此时 GEMM 已经变快、attention 的占比被"顶"出来了。这是 S3 的触发依据，不是回归。
-2. **`v100_sm70` 列的 RMSNorm 比 `s2` 列更贵**（12.7 vs 8.2）：因为 attention 切到 fp16 之后
-   qk-norm 也跟着进了 fp16 路径，norm 从 1 次变成 2 次 fp32 上采样。这一条在 S5 里被一并吃掉（→ 2.2）。
-3. **RoPE 只有 1.4 ms/block（46 ms/forward）**。第 2 节把它记成 366 ms 是错的（按 kernel 名猜语义），
+2. **`v100_sm70` 列的 RMSNorm 比 `s2` 列更贵**（12.8 vs 8.2）：attention 切到 fp16 之后 qk-norm 也跟着
+   进了 fp16 路径，norm 从 1 次变成 2 次 `fp32` 上采样。S5 把它压到 7.0。
+3. **RoPE 只有 1.5 ms/block（46 ms/forward）**。第 2 节把它记成 366 ms 是错的（按 kernel 名猜语义），
    见 [`OPTIMIZATION_PLAN.md`](OPTIMIZATION_PLAN.md#06-s5-结果把元素级-122-s-按算子拆开发现大头根本不是元素级)。
 
-### 单算子微基准（32 MB 张量，`scripts/deep_block.py micro`）
+### 单算子微基准（32 MB 张量，`scripts/deep_block.py micro` + `/tmp` 探针）
 
 | 操作 | PyTorch | 融合 Triton | 说明 |
 |---|---|---|---|
 | `x * s`（0 维 GPU 张量） | 0.299 ms（213 GB/s） | — | 通用 broadcast，不向量化 |
 | `x * 2.0`（Python 标量） | 0.122 ms（510 GB/s） | — | 对照组：同一份数据 |
 | `x.to(fp16)`（bf16→fp16） | 0.358 ms（178 GB/s） | — | `unrolled_elementwise_kernel<direct_copy>` |
-| `(x*s).to(fp16)` | 0.657 ms | **0.121 ms** | 线性层输入侧 |
-| `o.to(bf16)*2^k` | 0.536 ms | **0.123 ms** | 线性层输出侧 |
-| `x.abs().amax()` | 0.241 ms | **0.10 ms** | 在线预缩放的 k |
-| diffusers `RMSNorm` | 1.9~2.2 ms | **~0.2 ms** | 6 趟 → 1 趟 |
+| `(x*s).to(fp16)` | 0.657 ms | **0.121 ms** | 线性层输入侧（5.4×） |
+| `o.to(bf16)*2^k` | 0.536 ms | **0.123 ms** | 线性层输出侧（4.4×） |
+| `x.abs().amax()` | 0.241 ms | **0.10 ms** | 2.4×（必须回成输入 dtype，见 §8.4） |
+| diffusers `RMSNorm` | 1.82 ms | **0.81 ms** | 只融合 elementwise，方差留给 torch（2.2×） |
+| └ 其中方差+rstd（必须留在 torch） | 0.69 ms | — | 归约顺序无法在 Triton 里复刻 |
+| `torch.nn.functional.rms_norm`（原生融合，对照） | **1.79 ms** | — | 在 `sm_70` + bf16 上**几乎没有收益** |
 
-GPU 状态留痕：`1252 MHz / 1380 MHz（91%）`、`mem 877 MHz`、`pow 31 W`、`temp 38 ℃`；
+GPU 状态留痕：`1260~1290 MHz / 1380（91~93%）`、`mem 877 MHz`、`pow 31~36 W`、`temp 38~47 ℃`；
 同卡 `copy_` 实测峰值带宽 **497~551 GB/s**（V100-32GB 标称 900，本机最高拿到 61%），
 所以上表的"等效带宽"要跟 500 GB/s 而不是 900 GB/s 比 —— 即便如此，
 非向量化路径仍然只有它的 **1/3**。
 
+---
+
 ### 8.1 端到端验证（`1024²` / 9 步，同机同日 A/B）
 
-| 构建 | 端到端 (s) | 每 forward (ms) | 相对 bf16 基线 |
+| 构建 | 端到端 (s) | 每 forward (ms) | VAE (s) | 峰值显存 Alloc/Resv (GiB) | RSD | 相对 bf16 基线 |
+|---|---:|---:|---:|---:|---:|---:|
+| `noop`（bf16 基线，历史记录） | 229.17 | 24879 | 5.18 | 17.60 / 27.30 | ±0.29% | 1.00× |
+| `v100_sm70` − `fused_kernels` | 42.25 | 4595 | 0.89 | 14.10 / 17.50 | ±0.30% | 5.42× |
+| **`v100_sm70` + `fused_kernels`** | **36.48** | **3955** | 0.88 | 14.12 / 17.31 | ±0.23% | **6.28×** |
+
+`512²` / `768²` 同步复测：`8.65 s`（937 ms/fwd，6.35×）/ `19.14 s`（2073 ms/fwd，6.27×）。
+峰值显存不变。首张图会有约 `1 s` 的 Triton JIT（各 kernel 的第一份变体编译），之后常驻；
+`bench` 的 warmup 轮会完全吸收它；`VOLTA_T2IOPT_DISABLE=fused_kernels` 可一键回到 PyTorch 路径做 A/B。
+
+### 8.2 质量：**逐位等价**（这条是 S5 的硬契约）
+
+| 检查 | 结果 |
+|---|---|
+| 单算子：`HybridLinear` 融合 vs 原路径 | **逐位相同**（`max\|Δ\| = 0`） |
+| 单算子：融合 `RMSNorm` vs diffusers | **逐位相同**（`torch.equal` 为真，3 种形状） |
+| 单 block（开/关 S5） | `rel L2 = 0.000e+00`，`max\|Δ\| = 0` |
+| 真实 pipeline 逐模块（`t_embedder` / refiner / layers / final） | **全部逐位相同**，第一个不一致的模块 = `None` |
+| 端到端同种子出图（`512²`/2 步，9 步同样成立） | **逐像素相同**，latent `relL2 = 0.000e+00` |
+| 对 `fp32` 真值 SSIM（`512²`/2 步，`validate --fp32-ref`） | **0.98219 → GATE PASS**（与 S5 之前完全一致） |
+
+代价是速度：为了让"出图逐像素不变"成立，RMSNorm 的方差必须留在 torch 里算
+（`0.69 ms` 无法省），于是 S5 的收益从"不保证等价"版本的 `1.20×` 降到 **`1.16×`**。
+**这 4% 的加速换的是"质量结论不需要重新论证"**，见下一节为什么必须这么换。
+
+### 8.3 三个分叉点（都是"看起来等价、其实不等价"）
+
+| # | 现象 | 根因 | 修法 |
 |---|---|---|---|
-| `noop`（bf16 基线，历史记录） | 229.17 | 24879 | 1.00× |
-| `v100_sm70` − `fused_kernels` | 42.25 | 4595 | 5.42× |
-| **`v100_sm70` + `fused_kernels`** | **35.15** | **3806** | **6.52×** |
+| 1 | 单 block 对拍只差 `2.6e-4`，但**对 fp32 真值 SSIM 从 0.9822 掉到 0.9748**、踩破 0.98 门限 | 把方差也放进 Triton（1.9 → 0.18 ms，11×）后，`tl.sum` 的归约顺序与 torch 不同，`var` 差 ~1e-7 → 经 bf16 舍入放大成"约 0.4% 的元素差 1 ulp" | 方差与 `rstd` 留在 torch；只有 elementwise 进 kernel（2.2×） |
+| 2 | `t_embedder` 起整条轨迹分叉 | `unscale_cast` 的输出 dtype 取自 **bias（恒为 bf16）**，而慢路径是 `out.to(x.dtype)`。`TimestepEmbedder` 会读 `mlp[0].weight.dtype`（= `HybridLinear.weight` = **fp16**）来 cast 输入，于是快路径返回 bf16、慢路径返回 fp16 | 输出 dtype 由调用方显式传入（`dtype=x.dtype`） |
+| 3 | `layers.17` 起 `relL2 4.5e-5` 分叉 | 融合 `amax` 返回 **fp32**，而 `x.abs().amax()` 在 bf16 张量上返回 **bf16**；`k` 的 `log2(amax·ratio)` 是在该 dtype 里算的（bf16 只有 8 位尾数），在 2 的幂边界上 k 会差一档 → 缩放后的激活落进 fp16 **次正规区**，等比缩放被破坏 | `parts.max().to(x.dtype)` |
 
-`512²` / `768²` 同步复测：`8.08 s`（873 ms/fwd，6.80×）/ `18.09 s`（1956 ms/fwd，6.64×）。
-峰值显存不变（`14.10 GiB` Allocated，Reserved `17.50 → 17.30 GiB`）。
+外加一条**判据自身的问题**（不是 S5 的 bug，但必须知道）：同一构建重复运行 `latent relL2 = 0`（完全确定），
+可是**只翻转 fp16 归约顺序**（与 S5 无关的噪声级扰动）后，对 fp32 真值的 SSIM 就从 `0.9748` 飘到 `0.9795`。
+也就是说 **`min_ssim = 0.98` 这条门限本身就落在判据的噪声带里**，所以"对另一档的 SSIM"只能用来发现
+量级错误（0.3 那种），不能用来判定 `1e-5` 级别的实现差异。
 
-> 首张图会有约 `1 s` 的 Triton JIT（各 kernel 的第一份变体编译），之后常驻；
-> `bench` 的 warmup 轮会完全吸收它。`kernels.set_fast(False)` 或
-> `VOLTA_T2IOPT_DISABLE=fused_kernels` 可一键回到 PyTorch 路径做 A/B。
-
-### 8.2 三条否定结果（别重复踩）
+### 8.4 三条否定结果（别重复踩）
 
 | 尝试 | 实测 | 结论 |
 |---|---|---|
 | `torch.compile(mode="default"/"max-autotune-no-cudagraphs")` 包整个 block | `142.8 / 141.6 ms` vs eager `141.9 ms` | **1.00×**，Inductor 在这张图上没拿到融合 |
+| `torch.nn.functional.rms_norm`（torch 2.4+ 原生融合） | `1.79 ms` vs diffusers `1.82 ms` | 在 `sm_70`+bf16 上等于没融合 |
 | `preferred_blas_library("cublaslt")` | qkv `19.16 → 19.18`、ffn_in `33.51 → 33.87 ms` | GEMM 已在下限 |
-| 反缩放改 bf16 移位（`o.to(bf16)*2^k` vs `o.float()*2^k → to(bf16)`） | `0.536` vs `0.543 ms` | 贵的不是精度路径，是那两次非向量化 copy |
+| 反缩放改 bf16 移位 | `0.536` vs `0.543 ms` | 贵的不是精度路径，是那两次非向量化 copy |
 
-### 8.3 尚未修掉的口径缺口
+### 8.5 复现
 
-`validate --path <fp32 目录> --preset noop` **不能**真的跑 fp32：`load_optimized()` 用
-`adapter.native_dtype`（`bfloat16`）覆盖 preset dtype，`prepare_conditions()` 也恒按 `native_dtype`
-造条件张量（fp32 权重 × bf16 输入会直接报 dtype 错）。所以要复现 README 里"对 `fp32` 真值 SSIM"
-那条结论，需要给 `validate` 加 `--model-dtype` 并让条件张量跟随 —— 已记入待办。
+```bash
+python scripts/deep_block.py segments     # 逐算子账本（bf16 / hybrid / +attn / +fused 四档）
+python scripts/deep_block.py linear       # 单 Linear 包装开销：纯 matmul vs 现状 vs 候选
+python scripts/deep_block.py verify       # 单 block 开/关 S5 对拍（应为 rel L2 = 0）
+python scripts/deep_block.py compile      # torch.compile 对照（1.00×）
+
+# 端到端 A/B（同机同日）
+volta-t2iopt bench --preset v100_sm70 --size 1024 --steps 9 --tag s5
+VOLTA_T2IOPT_DISABLE=fused_kernels volta-t2iopt bench --preset v100_sm70 --size 1024 --steps 9 --tag s5_off
+
+# 质量门限：fp32 真值参考 + 候选（--model-dtype float32 现在真的会跑 fp32）
+volta-t2iopt validate --model-dtype float32 --preset noop --path ~/models/z-image-turbo \
+  --size 512 --steps 2 --tag fp32ref --warmup 1
+volta-t2iopt validate --preset v100_sm70 --size 512 --steps 2 --tag s5 \
+  --warmup 1 --fp32-ref results/val_z-image-turbo_noop_512_2step_fp32ref
+```

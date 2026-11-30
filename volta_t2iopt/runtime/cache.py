@@ -138,15 +138,40 @@ def _find_embed_file(adapter: ModelAdapter, dtype: torch.dtype) -> Path | None:
     return legacy if legacy.exists() else None
 
 
+#: 缓存跨精度回退顺序：没有目标精度就退到最近的可用精度再上/下转。
+#: 这条是为了 ``--model-dtype float32``（fp32 真值参考）能在只有 bf16 缓存时跑起来，
+#: 而且**参考与候选两侧用的是同一份条件张量**，对比只反映 transformer 的精度差异。
+_CAST_FALLBACK = (torch.bfloat16, torch.float16, torch.float32)
+_CAST_NOTICE: set[str] = set()
+
+
+def _find_embed_any(adapter: ModelAdapter, dtype: torch.dtype
+                    ) -> tuple[Path, torch.dtype] | None:
+    """先找精确精度的缓存；找不到就按回退顺序找别的精度。"""
+    for cand in (dtype, *[d for d in _CAST_FALLBACK if d is not dtype]):
+        path = _find_embed_file(adapter, cand)
+        if path is not None:
+            return path, cand
+    return None
+
+
 def load_conditions(adapter: ModelAdapter, prompt: str, *, dtype: torch.dtype | None = None,
                     device: str = "cuda") -> GenerationConditions:
-    """从缓存读条件；缓存缺失就报错并给出构建命令（不静默回退到加载 TE）。"""
+    """从缓存读条件；缓存缺失就报错并给出构建命令（不静默回退到加载 TE）。
+
+    `dtype` 缺缓存时会退到最近的可用精度并上转（一次提示），例如 `float32` ← `bfloat16`。
+    """
     dt = dtype or torch.bfloat16
-    path = _find_embed_file(adapter, dt)
-    if path is None:
+    found = _find_embed_any(adapter, dt)
+    if found is None:
         raise FileNotFoundError(
             f"没有条件缓存 {embed_cache_path(adapter, dt)}；先跑："
             f"volta-t2iopt cache embeds --model {adapter.name}")
+    path, src_dt = found
+    if src_dt is not dt and (adapter.name, str(dt), str(src_dt)) not in _CAST_NOTICE:
+        _CAST_NOTICE.add((adapter.name, str(dt), str(src_dt)))
+        print(f"[cache] 没有 {dtype_name(dt)} 条件缓存，用 {path.name} 上转到 {dtype_name(dt)}"
+              f"（两侧一致，不影响对拍）", flush=True)
     blob = torch.load(path, map_location="cpu", weights_only=True)
     key = prompt
     if key not in blob["embeds"]:
@@ -158,17 +183,39 @@ def load_conditions(adapter: ModelAdapter, prompt: str, *, dtype: torch.dtype | 
     item = blob["embeds"][key]
     if isinstance(item, list):          # 旧格式：直接是 list[tensor]
         item = dict(tensors=item, extras={})
+
+    def _move(t):                   # 上转只在 dtype 不同的时候发生（同精度是 no-op）
+        return t.to(device=device, dtype=dt) if torch.is_tensor(t) else t
+
     return GenerationConditions(prompt=key,
-                                tensors=[t.to(device) for t in item["tensors"]],
-                                extras={k: (v.to(device) if torch.is_tensor(v) else v)
-                                        for k, v in item.get("extras", {}).items()})
+                                tensors=[_move(t) for t in item["tensors"]],
+                                extras={k: _move(v) for k, v in item.get("extras", {}).items()})
+
+
+def pipe_model_dtype(pipe, adapter: ModelAdapter) -> torch.dtype:
+    """条件张量该用什么精度：**跟随实际加载的模型**，而不是适配器的原生精度。
+
+    否则 `--model-dtype float32`（fp32 真值参考）会拿着 bf16 条件张量去喂 fp32 权重，
+    矩阵乘直接 dtype 不匹配 —— 这正是历史文档里"对 fp32 真值 SSIM"那条结论用当前 CLI
+    复现不出来的原因。
+    """
+    try:
+        denoiser = adapter.denoiser(pipe)
+    except Exception:
+        denoiser = getattr(pipe, "transformer", None) or getattr(pipe, "unet", None)
+    for p in getattr(denoiser, "parameters", lambda: iter(()))():
+        return p.dtype
+    vae = getattr(pipe, "vae", None)
+    for p in getattr(vae, "parameters", lambda: iter(()))():
+        return p.dtype
+    return getattr(adapter, "native_dtype", torch.bfloat16)
 
 
 def prepare_conditions(pipe, adapter: ModelAdapter, prompt: str, *, use_cache: bool = True,
                        dtype: torch.dtype | None = None,
                        device: str = "cuda") -> GenerationConditions:
     """优先用缓存；没有缓存就走 TE（要求 pipe 里有 TE）。"""
-    dt = dtype or getattr(adapter, "native_dtype", torch.bfloat16)
+    dt = dtype or pipe_model_dtype(pipe, adapter)
     if use_cache:
         try:
             return load_conditions(adapter, prompt, dtype=dt, device=device)

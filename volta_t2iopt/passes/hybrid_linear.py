@@ -58,13 +58,25 @@ def required_k(amax: float, rowsum: float, out_limit: float = OUT_LIMIT,
     return min(k, k_max)
 
 
+def k_from_amax(amax: torch.Tensor, rowsum: float, out_limit: float = OUT_LIMIT,
+                k_max: int = K_MAX) -> torch.Tensor:
+    """由 `|x|max` 算 k（0 维 GPU 张量，**不产生 host 同步**）。
+
+    这是 k 的**唯一**实现，快慢两条路径共用 —— 不要为提速再写一份 kernel 版：
+
+    `ceil(log2(amax·rowsum/out_limit))` 对最后一位极敏感。曾经有一版设备端实现在
+    kernel 里算 `rowsum/out_limit`（fp32）而 Python 侧是 float64，1 ulp 的差异让 k 在
+    2 的幂边界翻一档；k 差 1 又会让缩放后的小激活落进 **fp16 次正规区**，等比缩放被破坏，
+    端到端出图随之分叉（同种子 SSIM 0.982 → 0.975）。
+    """
+    eff_rowsum = max(float(rowsum), 1.0)
+    return torch.clamp(torch.ceil(torch.log2(amax * (eff_rowsum / out_limit))), 0.0, float(k_max))
+
+
 def prescale_k(x: torch.Tensor, rowsum: float, out_limit: float = OUT_LIMIT,
                k_max: int = K_MAX) -> torch.Tensor:
-    """张量版：k 是 0 维 GPU 张量，**不产生 host 同步**。"""
-    amax = x.abs().amax()
-    eff_rowsum = max(float(rowsum), 1.0)
-    k = torch.clamp(torch.ceil(torch.log2(amax * (eff_rowsum / out_limit))), 0.0, float(k_max))
-    return k
+    """张量版：`k_from_amax(x.abs().amax(), ...)`。"""
+    return k_from_amax(x.abs().amax(), rowsum, out_limit, k_max)
 
 
 class HybridLinear(nn.Module):
@@ -124,11 +136,12 @@ class HybridLinear(nn.Module):
         if kernels.fast_ok(x):
             # 融合路径：预缩放 + bf16→fp16 一次向量化往返；反缩放 + cvt 再一次
             # （PyTorch 的 0 维张量乘法和跨 dtype copy 都走非向量化慢路径，实测 4~5×）
-            amax = kernels.amax_abs(x)
-            k = kernels.scale_k(amax, self.rowsum, self.out_limit, self.k_max)
+            amax = kernels.amax_abs(x)          # 只取 max，与归约顺序无关
+            k = k_from_amax(amax, self.rowsum, self.out_limit, self.k_max)
             xf = kernels.cast_scale_f16(x, k)
             out = torch.matmul(xf, self.w.T)
-            return kernels.unscale_cast_bf16(out, k, self.bias)
+            # 输出 dtype 必须跟输入一致（t_embedder 这类调用会传 fp16）
+            return kernels.unscale_cast(out, k, self.bias, dtype=x.dtype)
 
         k = prescale_k(x, self.rowsum, self.out_limit, self.k_max)
         s = torch.exp2(-k)

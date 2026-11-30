@@ -24,10 +24,15 @@
 
 三个包装函数都保持"输入是广义的，输出与 PyTorch 等价"，只在满足条件时走 Triton：
 
-- `amax_abs(x)` → `x.abs().amax()`
+- `amax_abs(x)` → `x.abs().amax()`（归约只取 max，与顺序无关，逐位安全）
+
+> **`k` 不在这个文件里算**：`ceil(log2(amax·rowsum/out_limit))` 对最后一位极其敏感
+> （`rowsum/out_limit` 走 float64 还是 fp32、`log2` 的 1 ulp 差异都能让 k 翻一档），
+> 而 k 差 1 会让缩放后的激活落进 fp16 次正规区、不再是等比缩放。所以 k 只在
+> `passes/hybrid_linear.py::k_from_amax` 里算一份，快慢路径共用。
 - `cast_scale_f16(x, s)` → `(x * s).to(float16)`（s 是 0 维设备张量；先乘再转，避免 x 转 fp16 溢出）
-- `unscale_cast_bf16(o, inv, bias)` → `(o.float() * inv + bias).to(o_or_bias_dtype)`
-- `rmsnorm(x, weight, eps)` → `diffusers RMSNorm.forward` 的等价实现
+- `unscale_cast(o, k, bias, dtype)` → `(o.float() * 2^k + bias).to(dtype)`（dtype 由调用方给）
+- `rmsnorm(x, weight, eps)` → `diffusers RMSNorm.forward` 的**逐位**等价实现
 
 全部 fp32 中间量、单次舍入；对 2 的幂缩放是精确移位，数值上与 PyTorch 路径一致或更好。
 """
@@ -48,7 +53,7 @@ except Exception:          # pragma: no cover - 测试环境 / 非 CUDA
 
 
 _FAST = False              # 由 passes/fused_ops.py 打开；关掉即全部退回 PyTorch 实现
-_STATS: dict[str, int] = {"amax": 0, "k": 0, "cast_scale": 0, "unscale_cast": 0,
+_STATS: dict[str, int] = {"amax": 0, "cast_scale": 0, "unscale_cast": 0,
                           "rmsnorm": 0, "fallback": 0}
 
 
@@ -85,23 +90,6 @@ if HAVE_TRITON:
         tl.store(OUT + pid, tl.max(tl.abs(x)))
 
     @triton.jit
-    def _k_kernel(AMAX, OUT, rowsum, n, out_limit,
-                  K_MAX: tl.constexpr, BLOCK: tl.constexpr):
-        """k = clamp(ceil(log2(amax·rowsum/out_limit)), 0, k_max)，全在设备上算，不回 host。
-
-        rowsum / out_limit 是**运行时标量**（不是 constexpr）：否则 276 层各自的 rowsum
-        会触发 276 次编译。
-        """
-        pid = tl.program_id(0)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
-        m = offs < n
-        a = tl.load(AMAX + offs, mask=m, other=0.0)
-        need = a * (rowsum / out_limit)
-        k = tl.ceil(tl.log2(tl.maximum(need, 1e-30)))
-        k = tl.minimum(tl.maximum(k, 0.0), K_MAX)
-        tl.store(OUT + offs, k, mask=m)
-
-    @triton.jit
     def _cast_scale_f16_kernel(X, OUT, K, n, BLOCK: tl.constexpr):
         """out = (x · 2^-k).to(fp16)：一次向量化读写，等价于 (x*s).half()。"""
         pid = tl.program_id(0)
@@ -114,7 +102,7 @@ if HAVE_TRITON:
     @triton.jit
     def _unscale_cast_kernel(O, OUT, K, BIAS, n_cols, n,
                              HAS_BIAS: tl.constexpr, BLOCK: tl.constexpr):
-        """out = (o · 2^k + bias).to(bf16)：替代 `o.float()*2^k (+bias) → to(bf16)` 的 3~4 次往返。"""
+        """out = (o · 2^k + bias).to(OUT.dtype)：替代 `o.float()*2^k (+bias) → to(dtype)` 的 3~4 次往返。"""
         pid = tl.program_id(0)
         offs = pid * BLOCK + tl.arange(0, BLOCK)
         m = offs < n
@@ -123,22 +111,22 @@ if HAVE_TRITON:
         if HAS_BIAS:
             cols = offs % n_cols
             x += tl.load(BIAS + cols, mask=m, other=0.0).to(tl.float32)
-        tl.store(OUT + offs, x.to(tl.bfloat16), mask=m)
+        tl.store(OUT + offs, x.to(OUT.dtype.element_ty), mask=m)
 
     @triton.jit
-    def _rmsnorm_kernel(X, W, OUT, eps, n_rows, n_cols,
-                        HAS_W: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_N: tl.constexpr):
+    def _rmsnorm_apply_kernel(X, W, RSTD, OUT, n_rows, n_cols,
+                              HAS_W: tl.constexpr, BLOCK_R: tl.constexpr,
+                              BLOCK_N: tl.constexpr):
+        """`y = round(x·rstd) → (×w) → round`，rstd 由 torch 提供（见 rmsnorm() 的注释）。"""
         pid = tl.program_id(0)
         rows = pid * BLOCK_R + tl.arange(0, BLOCK_R)
         cols = tl.arange(0, BLOCK_N)
         m = (rows < n_rows)[:, None] & (cols < n_cols)[None, :]
         off = rows[:, None] * n_cols + cols[None, :]
         x = tl.load(X + off, mask=m, other=0.0).to(tl.float32)
-        var = tl.sum(x * x, 1) / n_cols
-        y = x * (1.0 / tl.sqrt(var + eps))[:, None]
-        # ⚠️ 这里**故意**先舍到输出精度再乘 weight，复刻 diffusers 的两次舍入：
-        #    先"少舍一次更准"的写法会让端到端出图 SSIM 掉到 0.977（同种子），
-        #    因为扩散采样会把每层 ~0.4% 的差异放大。S5 的定位是"只换实现不改数值"。
+        rstd = tl.load(RSTD + rows, mask=rows < n_rows, other=1.0)[:, None]
+        y = x * rstd
+        # 复刻 diffusers 的两次舍入：先舍到输出精度，再乘 weight
         y16 = y.to(OUT.dtype.element_ty)
         if HAS_W:
             w = tl.load(W + cols, mask=cols < n_cols, other=0.0).to(tl.float32)
@@ -180,16 +168,11 @@ def amax_abs(x: torch.Tensor) -> torch.Tensor:
     parts = torch.empty(triton.cdiv(n, block), device=x.device, dtype=torch.float32)
     _absmax_kernel[_grid(n, block)](x, parts, n, BLOCK=block)
     _STATS["amax"] += 1
-    return parts.max()
-
-
-def scale_k(amax: torch.Tensor, rowsum: float, out_limit: float, k_max: int) -> torch.Tensor:
-    """由 amax 算 k（0 维张量，不产生 host 同步）。"""
-    out = torch.empty(1, device=amax.device, dtype=torch.float32)
-    _k_kernel[(1,)](amax.reshape(1), out, float(rowsum), 1, float(out_limit),
-                    K_MAX=int(k_max), BLOCK=1)
-    _STATS["k"] += 1
-    return out.reshape(())
+    # ⚠️ 必须回成**输入 dtype**：`x.abs().amax()` 在 bf16 张量上返回 bf16，
+    # 而 `k_from_amax` 会在该 dtype 里算 `log2(amax·ratio)`。返回 fp32 会让 k 在
+    # 2 的幂边界上差一档（bf16 只有 8 位尾数），进而改变 fp16 次正规区的舍入，
+    # 端到端出图就分叉了（实测 layers.17 起 relL2 4.5e-5）。
+    return parts.max().to(x.dtype)
 
 
 def cast_scale_f16(x: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
@@ -206,10 +189,15 @@ def cast_scale_f16(x: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def unscale_cast_bf16(o: torch.Tensor, k: torch.Tensor,
-                      bias: torch.Tensor | None = None) -> torch.Tensor:
-    """`(o.float() * 2^k + bias).to(bf16)`，单次向量化往返。"""
-    dtype = bias.dtype if bias is not None else torch.bfloat16
+def unscale_cast(o: torch.Tensor, k: torch.Tensor, bias: torch.Tensor | None = None,
+                 dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    """`(o.float() * 2^k + bias).to(dtype)`，单次向量化往返。
+
+    ⚠️ `dtype` 必须由调用方给（= **输入张量的 dtype**），不能从 bias 推断：
+    bias 在 checkpoint 里恒是 bf16，但输入可能是 fp16（例如 `TimestepEmbedder` 会读
+    `mlp[0].weight.dtype` —— 而 `HybridLinear.weight` 是 fp16）。推断错了会让这条路径
+    返回 bf16、而 PyTorch 路径返回 fp16，`t_embedder` 就此分叉，整条采样轨迹全变。
+    """
     if not (_FAST and o.is_cuda and o.is_contiguous()):
         _STATS["fallback"] += 1
         out = o.to(torch.float32) * torch.exp2(k)
@@ -219,7 +207,7 @@ def unscale_cast_bf16(o: torch.Tensor, k: torch.Tensor,
     n = o.numel()
     block = _pick_block(n)
     kf = k.to(torch.float32).reshape(1)
-    out = torch.empty(o.shape, device=o.device, dtype=torch.bfloat16)
+    out = torch.empty(o.shape, device=o.device, dtype=dtype)
     n_cols = o.shape[-1] if o.dim() else n
     b = bias
     if b is not None and not b.is_contiguous():
@@ -227,31 +215,40 @@ def unscale_cast_bf16(o: torch.Tensor, k: torch.Tensor,
     _unscale_cast_kernel[_grid(n, block)](o, out, kf, b if b is not None else o, n_cols, n,
                                           HAS_BIAS=b is not None, BLOCK=block)
     _STATS["unscale_cast"] += 1
-    return out.to(dtype) if dtype is not torch.bfloat16 else out
+    return out
 
 
 def rmsnorm(x: torch.Tensor, weight: torch.Tensor | None, eps: float,
             out_dtype: torch.dtype | None = None) -> torch.Tensor:
-    """`diffusers.models.normalization.RMSNorm.forward` 的等价实现（末维归一化）。"""
-    dtype = out_dtype or (weight.dtype if weight is not None
-                          and weight.dtype in (torch.float16, torch.bfloat16) else x.dtype)
+    """`diffusers.models.normalization.RMSNorm.forward` 的**逐位等价**实现（末维归一化）。
+
+    ## 为什么方差不做进 kernel
+
+    第一版把方差也放进 Triton（1.9 → 0.18 ms，11×），但 `tl.sum` 的归约顺序与 torch 不同，
+    `var` 会差 ~1e-7，经 bf16 舍入放大成"约 0.4% 的元素差 1 个 ulp"，端到端出图就对不上了
+    （同种子 512²/2 步：对 fp32 真值 SSIM 从 0.9822 掉到 0.9748，直接踩破 0.98 的门限）。
+
+    归约顺序无法在 Triton 里复刻，所以**方差与 rstd 交给 torch**（`0.69 ms`，与上游逐位一致），
+    只有 elementwise 的"乘 + 两次舍入 + 乘 weight"进 kernel（`~0.12 ms`）。
+    合计 `~0.81 ms` vs diffusers `1.82 ms`（2.2×），换来的是**输出逐位相同**。
+    """
+    dtype = out_dtype or (weight.dtype if weight is not None else x.dtype)
     n_cols = int(x.shape[-1]) if x.dim() else 0
     if not fast_ok(x) or n_cols == 0 or n_cols > 4096:
         _STATS["fallback"] += 1
         var = x.to(torch.float32).pow(2).mean(-1, keepdim=True)
         y = (x.to(torch.float32) * torch.rsqrt(var + eps)).to(dtype)
-        if weight is not None:
-            y = y * weight.to(dtype)
-        return y
+        return (y * weight.to(dtype)) if weight is not None else y
     n_rows = x.numel() // n_cols
+    var = x.to(torch.float32).pow(2).mean(-1, keepdim=True)      # 与上游同一归约顺序
+    rstd = torch.rsqrt(var + eps)                                # (n_rows, 1) fp32
     block_n = 1
     while block_n < n_cols:
         block_n *= 2
-    block_n = min(block_n, 4096)
     block_r = max(1, min(16, 4096 // block_n))
     out = torch.empty(x.shape, device=x.device, dtype=dtype)
-    _rmsnorm_kernel[_grid(n_rows, block_r)](
-        x, weight if weight is not None else x, out, float(eps), n_rows, n_cols,
+    _rmsnorm_apply_kernel[_grid(n_rows, block_r)](
+        x, weight if weight is not None else x, rstd, out, n_rows, n_cols,
         HAS_W=weight is not None, BLOCK_R=block_r, BLOCK_N=block_n)
     _STATS["rmsnorm"] += 1
     return out

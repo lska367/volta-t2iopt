@@ -52,10 +52,9 @@ def _rmsnorm_forward_factory(orig):
         weight = self.weight
         if not kernels.fast_ok(hidden_states):
             return orig(self, hidden_states)
-        # diffusers 语义：weight 是半精度就按 weight 的 dtype 输出，否则回输入 dtype
-        out_dtype = (weight.dtype if weight is not None
-                     and weight.dtype in (torch.float16, torch.bfloat16)
-                     else hidden_states.dtype)
+        # diffusers 语义：有 weight 就按 weight 的 dtype 输出（fp32 weight → fp32 输出），
+        # 没有 weight（elementwise_affine=False）就回输入 dtype。
+        out_dtype = weight.dtype if weight is not None else hidden_states.dtype
         return kernels.rmsnorm(hidden_states, weight, self.eps, out_dtype)
 
     return forward

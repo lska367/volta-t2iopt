@@ -435,6 +435,11 @@ def cmd_micro(args):
         print(f"{name:26s} {bench(fn, args.iters):8.3f}")
 
 
+def _torch_k(amax, rowsum=120.0, out_limit=50000.0, k_max=20):
+    from volta_t2iopt.passes.hybrid_linear import k_from_amax
+    return k_from_amax(amax, rowsum, out_limit, k_max)
+
+
 def _rms16(x, w):
     xh = x.half()
     var = xh.float().pow(2).mean(-1, keepdim=True)

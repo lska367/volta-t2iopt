@@ -3,7 +3,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch 2.0–2.8](https://img.shields.io/badge/PyTorch-2.0--2.8%20(cu128)-ee4c2c.svg)](https://pytorch.org/)
 [![Target GPU](https://img.shields.io/badge/GPU-Volta%20%2F%20Turing%20(sm__70%2F75)-76b900.svg)](#环境要求与安装)
-[![Tests](https://img.shields.io/badge/tests-133%20passed%20(CPU--only)-brightgreen.svg)](#开发与测试)
+[![Tests](https://img.shields.io/badge/tests-142%20passed%20(CPU--only)-brightgreen.svg)](#开发与测试)
 
 > **面向 pre-Ampere GPU（Volta / Turing）优化的文生图（T2I）推理引擎：将 `bf16`-native 扩散模型安全迁移至 `fp16` Tensor Core，并提供完整推理调度、Prompt 缓存与 OpenAI 兼容 HTTP 服务。**
 
@@ -13,9 +13,10 @@
 
 ```text
 Tesla V100-32GB (sm_70) · Z-Image-Turbo 6B DiT · 1024×1024 / 9 steps（warmup 1 + repeats 3，中位数）
-bf16 基线 229.17 s  ──►  volta-t2iopt 35.15 s（6.52× 端到端加速，±0.21%，显存保留 27.3 → 17.3 GiB）
-每 Forward 24879 ms ──► 3806 ms（6.53×）
+bf16 基线 229.17 s  ──►  volta-t2iopt 36.48 s（6.28× 端到端加速，±0.23%，显存保留 27.3 → 17.3 GiB）
+每 Forward 24879 ms ──► 3955 ms（6.29×）
 图像质量（vs fp32 真值）：SSIM 0.968 ──► 0.982（无 inf/nan）
+点算子融合（S5）是**逐位等价**的：开/关它，同种子出图**逐像素相同**
 ```
 
 ---
@@ -190,9 +191,12 @@ with vt.optimize(pipe, preset="auto") as sess:
 | 1 | `hybrid_linear` | `bf16` GEMM 无张量核 → 替换为 `fp16` 权重 + **在线自适应 2 的幂预缩放** + `fp32` 累加 | `24.9 s → 7.9 s / fwd` | 卡支持 `bf16` 张量核，或模型原生非 `bf16` |
 | 2 | `attn_fp16` | `sm_70` mem-efficient 后端仅有 `f16` 版 CUTLASS FMHA，`bf16` 会回退至 math 后端 | `(1,30,4160,128)`: `137.5 → 30.1 ms` | 同上 |
 | 3 | `decoder_fp16` | VAE 解码属带宽密集型，cuDNN 具备原生 `fp16` kernel | `1024²` 解码：`5.26 → 1.02 s`（SSIM `0.99966`） | Decoder 目标精度与模型一致，或无 `fp16` 张量核 |
-| 4 | `fused_kernels` | PyTorch 的 0 维设备张量广播与跨 dtype copy 都是非向量化慢路径；diffusers 的 RMSNorm 有 6 趟 `fp32` 上采样 | 单 block `143.7 → 119.9 ms`；端到端 `42.25 → 35.15 s` | 没有 Triton/CUDA，或卡支持 `bf16` 张量核（不会出现这条转换链） |
+| 4 | `fused_kernels` | PyTorch 的 0 维设备张量广播与跨 dtype copy 都是非向量化慢路径；diffusers 的 RMSNorm 有 6 趟 `fp32` 上采样 | 单 block `141.6 → 123.6 ms`；端到端 `42.25 → 36.48 s` | 没有 Triton/CUDA，或卡支持 `bf16` 张量核（不会出现这条转换链） |
 
-> `fused_kernels` 的数值口径是**只换实现不改数值**：`HybridLinear` 融合后与原路径**逐位相同**（`max|Δ| = 0`，2 的幂缩放是精确移位），RMSNorm 融合后单次调用 `rel L2 1.6e-5`（`fp32` 归约顺序级，且刻意复刻 diffusers 的两次舍入）。
+> `fused_kernels` 的数值口径是**逐位等价，不是"差不多"**：开/关它，同种子出图**逐像素相同**
+> （latent `relL2 = 0.000e+00`；真实 pipeline 的 `t_embedder` / refiner / 30 层 / final 逐模块对拍全部相同）。
+> 为此 `RMSNorm` 的方差与 `rstd` 刻意留在 torch 里算（`0.69 ms` 无法省），只有 elementwise 进 kernel ——
+> 归约顺序换掉的 `1e-7` 会被 `bf16` 舍入放大，足以让对 `fp32` 真值的 SSIM 从 `0.982` 掉到 `0.975`。
 
 **为什么必须在线计算预缩放因子 $k$**：同一层 `noise_refiner.1.feed_forward.w2` 的输入激活幅值在 `1024²` 下为 `5824`，在 `512²` 下飙升至 `25472`，且同一次采样中后续 step 仍会增长，静态查表必然失效。`HybridLinear` 在每次前向中直接在 GPU 上计算：
 
@@ -243,32 +247,32 @@ example/              # 8 个渐进式使用案例（含引擎推理、HTTP 服�
 | `s2` | `hybrid_linear` | 78.24 | 2.93× | 8115 | 3.07× | ±0.17% | 5.19 | 17.60 / 28.10 | 1267 MHz (92%) | 3 |
 | `s3` | `+ attn_fp16` | 47.25 | 4.85× | 4672 | 5.33× | ±0.11% | 5.19 | 17.60 / 23.10 | 1282 MHz (93%) | 3 |
 | `v100_sm70` (S2+S3+S4) | `+ decoder_fp16` | 42.25 | 5.42× | 4595 | 5.41× | ±0.30% | 0.89 | 14.10 / 17.50 | 1290 MHz (93%) | 3 |
-| **`v100_sm70`** | **`+ fused_kernels`** | **35.15** | **6.52×** | **3806** | **6.53×** | **±0.21%** | **0.88** | **14.10 / 17.30** | 1290 MHz (93%) | 3 |
+| **`v100_sm70`** | **`+ fused_kernels`** | **36.48** | **6.28×** | **3955** | **6.29×** | **±0.23%** | **0.88** | **14.12 / 17.31** | 1260 MHz (91%) | 3 |
 
-> 相比 `noop` 基线，`v100_sm70` 在 `1024²` 下端到端提速 **6.52×**（`229.17 s → 35.15 s`），VAE 解码提速 **5.89×**（`5.18 s → 0.88 s`），同时峰值显存占用降低 **3.50 GiB**（Allocated `17.60 → 14.10 GiB`）、Allocator 保留量降低 **10.00 GiB**（Reserved `27.30 → 17.30 GiB`）。
+> 相比 `noop` 基线，`v100_sm70` 在 `1024²` 下端到端提速 **6.28×**（`229.17 s → 36.48 s`），VAE 解码提速 **5.89×**（`5.18 s → 0.88 s`），同时峰值显存占用降低 **3.48 GiB**（Allocated `17.60 → 14.12 GiB`）、Allocator 保留量降低 **9.99 GiB**（Reserved `27.30 → 17.31 GiB`）。
 >
-> 第 4 行为**同机同日 A/B**（`VOLTA_T2IOPT_DISABLE=fused_kernels` 关掉最后一档），所以 `42.25 → 35.15 s` 是 `fused_kernels` 的净收益（**1.20×**）。
+> 第 4 行为**同机同日 A/B**（`VOLTA_T2IOPT_DISABLE=fused_kernels` 关掉最后一档），所以 `42.25 → 36.48 s` 是 `fused_kernels` 的净收益（**1.16×**）。
 
 ### 2. Z-Image-Turbo 多分辨率对比（`9 steps`，`noop` vs `v100_sm70`）
 
 | 分辨率 | Preset | 端到端 (s) | 端到端加速 | 每 Forward (ms) | Forward 加速 | 离散度 (RSD) | VAE (s) | 峰值显存 Alloc/Resv (GiB) | SM 时钟 | n |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `512×512` | `noop` (baseline) | 54.92 | 1.00× | 5959 | 1.00× | ±0.10% | 1.29 | 13.20 / 14.50 | 1230 MHz (89%) | 3 |
-| `512×512` | **`v100_sm70`** | **8.08** | **6.80×** | **873** | **6.83×** | **±0.01%** | **0.21** | **12.30 / 13.70** | 1290 MHz (93%) | 3 |
+| `512×512` | **`v100_sm70`** | **8.65** | **6.35×** | **937** | **6.36×** | **±0.04%** | **0.21** | **12.34 / 13.72** | 1260 MHz (91%) | 3 |
 | `768×768` | `noop` (baseline) | 120.05 | 1.00× | 13019 | 1.00× | ±0.01% | 2.87 | 15.10 / 18.70 | 1230 MHz (89%) | 3 |
-| `768×768` | **`v100_sm70`** | **18.09** | **6.64×** | **1956** | **6.66×** | **±0.14%** | **0.48** | **13.10 / 15.20** | 1290 MHz (93%) | 3 |
+| `768×768` | **`v100_sm70`** | **19.14** | **6.27×** | **2073** | **6.28×** | **±0.13%** | **0.48** | **13.08 / 15.25** | 1260 MHz (91%) | 3 |
 | `1024×1024` | `noop` (baseline) | 229.17 | 1.00× | 24879 | 1.00× | ±0.29% | 5.18 | 17.60 / 27.30 | 1230 MHz (89%) | 3 |
-| `1024×1024` | **`v100_sm70`** | **35.15** | **6.52×** | **3806** | **6.53×** | **±0.21%** | **0.88** | **14.10 / 17.30** | 1290 MHz (93%) | 3 |
+| `1024×1024` | **`v100_sm70`** | **36.48** | **6.28×** | **3955** | **6.29×** | **±0.23%** | **0.88** | **14.12 / 17.31** | 1260 MHz (91%) | 3 |
 
 > `v100_sm70` 行均为 `+fused_kernels` 的最新实测；`noop` 基线行不受该 Pass 影响，沿用原记录。
-> 加速比随分辨率下降而上升（`6.80× / 6.64× / 6.52×`），与"小分辨率下 GEMM/元素级占比更高"的机制一致。
+> 加速比随分辨率下降而上升（`6.35× / 6.27× / 6.28×`），与"小分辨率下 GEMM/元素级占比更高"的机制一致。
 
 ### 3. Z-Image-Turbo 多步数扩展与长周期稳定性（`1024×1024`，`9–200 steps`，`noop` vs `v100_sm70`）
 
 > **口径说明**：本表为 **`+fused_kernels` 之前**那次长周期实测（2026-11-29）的完整记录，保留原样以便对照。
-> `fused_kernels` 的收益是**每 forward 固定量**（同机同日 A/B：`4595 → 3806 ms`，即 −789 ms/forward），
-> 与步数无关，因此本表中 `v100_sm70` 列每行都应再减 `789 ms × steps`（例如 200 步约再省 `158 s`，
-> 端到端 `944.08 → ~786 s`、加速比 `5.31× → ~6.37×`）。重跑长周期矩阵见 [`scripts/bench_steps.sh`](scripts/bench_steps.sh)。
+> `fused_kernels` 的收益是**每 forward 固定量**（同机同日 A/B：`4595 → 3955 ms`，即 −640 ms/forward），
+> 与步数无关，因此本表中 `v100_sm70` 列每行都应再减 `640 ms × steps`（例如 200 步约再省 `128 s`，
+> 端到端 `944.08 → ~816 s`、加速比 `5.31× → ~6.14×`）。重跑长周期矩阵见 [`scripts/bench_steps.sh`](scripts/bench_steps.sh)。
 
 为验证高精度/高步数长周期推理下的性能线性度、显存稳定性与在线预缩放数值稳定性，在同一 V100 上对 **9 / 36 / 72 / 144 / 200 步**进行了完整实测（`--warmup 1 --repeats 3 --gpu-samples 1`）：
 
@@ -303,13 +307,11 @@ example/              # 8 个渐进式使用案例（含引擎推理、HTTP 服�
 ### 关键评估口径
 
 - **质量以 `fp32` 真值为准**：最终优化版对 `fp32` 真值 SSIM 为 **0.982**，高于 `bf16` 基线的 0.968（`fp16` 10 位尾数高于 `bf16` 8 位尾数）。直接对比 `bf16` 基线 9 步图 SSIM 约 0.978，属于两条数值路径的分叉而非画质回归。
-- **"只换实现不改数值"的判据在算子级，不在出图 SSIM**：`fused_kernels` 的 `HybridLinear` 侧与原路径
-  **逐位相同**（`max|Δ| = 0`），RMSNorm 侧单次调用 `rel L2 1.6e-5`（`fp32` 归约顺序级）。
-  但同种子出图对比会看到 latent `relL2 9.4e-2` / SSIM `0.973` —— 那不是回归：
-  同配置重跑是 `relL2 = 0`（完全确定），而同一条 pipeline 对任何数值改动都放大约 `10³×`
-  （历史 S2/S3 两次改动分别是 `2.7e-2` / 出图 `0.978`）。**把 RMSNorm 的差异从 `1.6e-5` 放大 250 倍
-  （少舍一次的版本），出图 SSIM 也只在 `0.977~0.984` 之间摆动** —— 指标在这个量级已饱和，
-  所以"对另一档的 SSIM"不是质量判据，只能看算子级误差与可复现性。
+- **出图 SSIM 的分辨率只有"量级"**：同一构建重复运行是 `latent relL2 = 0`（完全确定），
+  但**只翻转 `fp16` 归约顺序**（与实现改动无关的噪声级扰动），对 `fp32` 真值的 SSIM 就从 `0.9748`
+  飘到 `0.9795` —— `min_ssim = 0.98` 这条门限本身就落在判据噪声带里。所以出图 SSIM 用来发现
+  量级错误（0.3 那种），**"实现对不对"必须靠算子级逐位对拍**（`python scripts/deep_block.py verify`）。
+  `fused_kernels` 正是按这个标准做的：开/关它，出图**逐像素相同**。
 - **Latent `relL2` 仅作诊断**：扩散采样会放大每步微小差异（1 forward 约 `2.7e-2`，9 步约 `8e-2`），实现正确性应通过单层 GEMM 误差（`volta-t2iopt microbench gemm-error`，量级 `1e-4`）验证。
 - **VAE 与 Profiler 隔离计时**：直接包住 `vae.decode` 统计解码耗时；Profile 时同时记录带 profiler 与干净 forward 耗时，避免将 profiler 伪造的空转误判为真实瓶颈。
 - **预热 + 重复 + 硬件留痕**：默认 `--warmup 1 --repeats 3` 报中位数与相对标准差（RSD），同时记录 GPU 时钟/温度/功耗/降频位与软件栈开关，详见 [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md)。
@@ -356,7 +358,7 @@ python -m volta_t2iopt.analysis.plot --mode steps --dir results \
 
 - **已验证硬件范围**：真机实测目前仅覆盖 Tesla V100（`sm_70`）；Ampere+ 设备的自动跳过策略由单元测试覆盖。
 - **适用模型范围**：面向基于 `diffusers` 且主干使用标准 `nn.Linear` 的扩散模型；自定义融合 Linear Kernel 或非 `diffusers` 管线暂不适用。
-- **`fused_kernels` 的边界**：依赖 Triton（首张图会有约 `1 s` 的 JIT 编译，之后常驻；`bench` 的 warmup 轮会吸收）；`HybridLinear` 要求输入连续，不连续时自动退回 PyTorch 路径。
+- **`fused_kernels` 的边界**：依赖 Triton（首张图会有约 `1 s` 的 JIT 编译，之后常驻；`bench` 的 warmup 轮会吸收）；`HybridLinear` 要求输入连续、`RMSNorm` 要求末维 ≤ 4096，不满足时自动退回 PyTorch 路径。RMSNorm 的方差/`rstd` 有意留在 torch（省下它就能拿 11× 而不是 2.2×，但归约顺序一换就不再逐位等价）。
 - **已否决方向**：CUDA Graph 已通过无 profiler 实测否决（真实 GPU 空转 ≈ 0%，无收益上限）。
 - **后续方向（未实现，且已判定投入产出比不划算）**：GEMM 已到同形状纯 matmul 下限（`18~19.5 TFLOPS`，`cublasLt` 实测无差）、attention 已是 cutlass FMHA（`~17 TFLOPS` 有效值），剩余元素级只有 `rope 1.5 + silu-mul 0.9 ms/block`（合计 < `80 ms/forward`，约 2%）。真正的下一页是算法层（更少步数 / 更低分辨率）或自写融合注意力 kernel。
 

@@ -116,9 +116,9 @@ z-image-turbo | preset v100_sm70 | 1024px / 9 step | warmup 1 + repeats 3
 
 > [!IMPORTANT]
 > **口径**：下表是 `+fused_kernels`（S5）**之前**那次长周期实测的完整记录。
-> S5 的收益是**每 forward 固定量**：同机同日 A/B 实测 `4595 → 3806 ms`（−789 ms/forward），
-> 与步数无关（9 步端到端 `42.25 → 35.15 s`，见 [README](../README.md#1-z-image-turbo-10241024--9-steps-逐级消融对比含-baseline)）。
-> 因此本表 `v100_sm70` 列每行按 `−789 ms × steps` 校正即可，例如 200 步约再省 `158 s`（`944 → ~786 s`）。
+> S5 的收益是**每 forward 固定量**：同机同日 A/B 实测 `4595 → 3955 ms`（−640 ms/forward），
+> 与步数无关（9 步端到端 `42.25 → 36.48 s`，见 [README](../README.md#1-z-image-turbo-10241024--9-steps-逐级消融对比含-baseline)）。
+> 因此本表 `v100_sm70` 列每行按 `−640 ms × steps` 校正即可，例如 200 步约再省 `128 s`（`944 → ~816 s`）。
 > 重跑：`bash scripts/bench_steps.sh`。
 
 ![Multi-Step Scaling](assets/bench_v100_steps_scaling.png)
