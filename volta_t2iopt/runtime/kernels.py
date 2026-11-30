@@ -48,8 +48,8 @@ except Exception:          # pragma: no cover - 测试环境 / 非 CUDA
 
 
 _FAST = False              # 由 passes/fused_ops.py 打开；关掉即全部退回 PyTorch 实现
-_STATS: dict[str, int] = {"amax": 0, "cast_scale": 0, "unscale_cast": 0, "rmsnorm": 0,
-                          "fallback": 0}
+_STATS: dict[str, int] = {"amax": 0, "k": 0, "cast_scale": 0, "unscale_cast": 0,
+                          "rmsnorm": 0, "fallback": 0}
 
 
 def fast_enabled() -> bool:
@@ -188,7 +188,7 @@ def scale_k(amax: torch.Tensor, rowsum: float, out_limit: float, k_max: int) -> 
     out = torch.empty(1, device=amax.device, dtype=torch.float32)
     _k_kernel[(1,)](amax.reshape(1), out, float(rowsum), 1, float(out_limit),
                     K_MAX=int(k_max), BLOCK=1)
-    _STATS["amax"] += 1
+    _STATS["k"] += 1
     return out.reshape(())
 
 
@@ -235,14 +235,14 @@ def rmsnorm(x: torch.Tensor, weight: torch.Tensor | None, eps: float,
     """`diffusers.models.normalization.RMSNorm.forward` 的等价实现（末维归一化）。"""
     dtype = out_dtype or (weight.dtype if weight is not None
                           and weight.dtype in (torch.float16, torch.bfloat16) else x.dtype)
-    if not fast_ok(x):
+    n_cols = int(x.shape[-1]) if x.dim() else 0
+    if not fast_ok(x) or n_cols == 0 or n_cols > 4096:
         _STATS["fallback"] += 1
         var = x.to(torch.float32).pow(2).mean(-1, keepdim=True)
         y = (x.to(torch.float32) * torch.rsqrt(var + eps)).to(dtype)
         if weight is not None:
             y = y * weight.to(dtype)
         return y
-    n_cols = int(x.shape[-1])
     n_rows = x.numel() // n_cols
     block_n = 1
     while block_n < n_cols:

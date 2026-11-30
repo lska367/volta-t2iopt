@@ -97,12 +97,12 @@ class FusedKernelsPass(Pass):
         patched._vt2_orig = self._orig        # type: ignore[attr-defined]
         RMSNorm.forward = patched
 
-        cfg = self.ctx.config.pass_config(self.name)
+        import triton
+
         return PatchResult(
             pass_name=self.name, applied=True, modules=1,
             details=dict(linear_epilogue=True, rmsnorm=True,
-                         triton=str(__import__("triton").__version__),
-                         enable_flag=str(cfg.get("enabled", True))),
+                         triton=str(triton.__version__)),
             notes=["Linear 预缩放/反缩放 + RMSNorm 走融合 kernel（单次向量化往返，fp32 中间量）",
                    "语义不变：仍是先乘再转 fp16、2 的幂精确移位、单次舍入（比原路径更准）",
                    "torch.compile 包 block 实测 1.00×，所以这里是手写 kernel 而不是 compile"],
