@@ -16,7 +16,8 @@ def cap(sm: int, measured: dict | None = None) -> Capability:
 
 def test_volta_bf16_model_gets_all_passes():
     cfg = auto_config(cap(70), torch.bfloat16)
-    assert cfg.enabled_passes() == ["hybrid_linear", "attn_fp16", "decoder_fp16"]
+    assert cfg.enabled_passes() == ["hybrid_linear", "attn_fp16", "decoder_fp16",
+                                    "fused_kernels"]
     assert cfg.effective_decoder_dtype() == torch.float16
     assert any("bf16" in n for n in cfg.notes)
 

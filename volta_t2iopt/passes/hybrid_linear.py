@@ -33,6 +33,8 @@ from typing import ClassVar
 import torch
 import torch.nn as nn
 
+from ..runtime import kernels
+
 from .base import Context, Pass, PatchResult, register
 
 FP16_MAX = 65504.0
@@ -118,6 +120,15 @@ class HybridLinear(nn.Module):
             out = torch.matmul(x.to(torch.float16), self.w.T)
             out = out.to(torch.float32) + (self.bias if self.bias is not None else 0.0)
             return out.to(x.dtype)
+
+        if kernels.fast_ok(x):
+            # 融合路径：预缩放 + bf16→fp16 一次向量化往返；反缩放 + cvt 再一次
+            # （PyTorch 的 0 维张量乘法和跨 dtype copy 都走非向量化慢路径，实测 4~5×）
+            amax = kernels.amax_abs(x)
+            k = kernels.scale_k(amax, self.rowsum, self.out_limit, self.k_max)
+            xf = kernels.cast_scale_f16(x, k)
+            out = torch.matmul(xf, self.w.T)
+            return kernels.unscale_cast_bf16(out, k, self.bias)
 
         k = prescale_k(x, self.rowsum, self.out_limit, self.k_max)
         s = torch.exp2(-k)

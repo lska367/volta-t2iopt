@@ -22,3 +22,9 @@ enabled = true
 
 [passes.decoder_fp16]
 enabled = true
+
+# 点算子融合：Linear 的预缩放/反缩放 + RMSNorm。
+# 动机是 PyTorch 在这张卡上的两条非向量化慢路径（0 维张量当标量 213 GB/s、
+# bf16↔fp16 direct_copy 178 GB/s），不是"kernel 太多"。实测省 ~730 ms/forward。
+[passes.fused_kernels]
+enabled = true

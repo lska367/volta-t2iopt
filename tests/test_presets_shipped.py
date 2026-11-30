@@ -7,7 +7,7 @@ import torch
 from volta_t2iopt.config import PRESET_DIR, OptimizerConfig
 
 EXPECTED = {
-    "v100_sm70": ["hybrid_linear", "attn_fp16", "decoder_fp16"],
+    "v100_sm70": ["hybrid_linear", "attn_fp16", "decoder_fp16", "fused_kernels"],
     "s3": ["hybrid_linear", "attn_fp16"],
     "s2": ["hybrid_linear"],
     "noop": [],

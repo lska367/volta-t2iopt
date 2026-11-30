@@ -239,3 +239,55 @@ volta-t2iopt validate --preset noop      --size 1024 --steps 9 --tag base
 volta-t2iopt validate --preset v100_sm70 --size 1024 --steps 9 --tag opt \
   --baseline results/val_z-image-turbo_noop_1024_9step_base
 ```
+
+---
+
+## 8. 算子级预算（S5，2026-11-30，单 block 逐段 CUDA-event 计时）
+
+前面几节都是**按 kernel 名归因**（`gemm/attn/elt` 三个桶），到 S5 需要更细的粒度：到底是哪个算子、
+哪一行代码在花钱。方法：`scripts/deep_block.py` —— 装一个真实 `ZImageTransformerBlock`
+（`layers.0` 的真实权重、4096 图 token + 64 cap token 的真实形状），把 block forward 逐段插桩计时。
+
+**可外推性已验证**：单 block @4160 token 的耗时 × 32 ≈ 一次 forward
+（复刻 143.7 × 32 = 4597 ms vs 历史实测 4570 ms，误差 0.6%）。
+
+### 逐段账本（1024²，ms/block，×32 = ms/forward）
+
+| 段 | bf16 基线 | `s2`（只换 GEMM） | `v100_sm70` | **`v100_sm70` + S5** |
+|---|---|---|---|---|
+| `ffn_w1w3`（2 GEMM + 包装） | 273.55 | 39.62 | 38.42 | **32.43** |
+| `qkv`（3 GEMM + 包装） | 153.55 | 25.09 | 25.13 | **21.15** |
+| `ffn_w2` | 137.01 | 20.86 | 20.76 | **18.17** |
+| `to_out` | 56.84 | 9.09 | 8.25 | **6.75** |
+| `sdpa` | 133.31 | 136.50 | 33.15 | 34.30 |
+| RMSNorm ×6 | 7.60 | 8.19 | 12.69 | **2.20** |
+| `rope` ×2 | 1.33 | 1.44 | 1.43 | 1.49 |
+| `silu_mul` | 0.95 | 1.02 | 0.93 | 0.93 |
+| 其他（adaLN / `attn_scale`） | 0.43 | 0.66 | 0.65 | 0.52 |
+| **合计** | **764.2** | **249.4** | **143.7** | **119.9** |
+
+三点必须记住：
+
+1. **`sdpa` 之前的 `bf16` 列里，attention 贵在 math 后端**（133 ms），而 `s2` 列反而更高（136.5）
+   —— 因为此时 GEMM 已经变快、attention 的占比被"顶"出来了。这是 S3 的触发依据，不是回归。
+2. **`v100_sm70` 列的 RMSNorm 比 `s2` 列更贵**（12.7 vs 8.2）：因为 attention 切到 fp16 之后
+   qk-norm 也跟着进了 fp16 路径，norm 从 1 次变成 2 次 fp32 上采样。这一条在 S5 里被一并吃掉（→ 2.2）。
+3. **RoPE 只有 1.4 ms/block（46 ms/forward）**。第 2 节把它记成 366 ms 是错的（按 kernel 名猜语义），
+   见 [`OPTIMIZATION_PLAN.md`](OPTIMIZATION_PLAN.md#06-s5-结果把元素级-122-s-按算子拆开发现大头根本不是元素级)。
+
+### 单算子微基准（32 MB 张量，`scripts/deep_block.py micro`）
+
+| 操作 | PyTorch | 融合 Triton | 说明 |
+|---|---|---|---|
+| `x * s`（0 维 GPU 张量） | 0.299 ms（213 GB/s） | — | 通用 broadcast，不向量化 |
+| `x * 2.0`（Python 标量） | 0.122 ms（510 GB/s） | — | 对照组：同一份数据 |
+| `x.to(fp16)`（bf16→fp16） | 0.358 ms（178 GB/s） | — | `unrolled_elementwise_kernel<direct_copy>` |
+| `(x*s).to(fp16)` | 0.657 ms | **0.121 ms** | 线性层输入侧 |
+| `o.to(bf16)*2^k` | 0.536 ms | **0.123 ms** | 线性层输出侧 |
+| `x.abs().amax()` | 0.241 ms | **0.10 ms** | 在线预缩放的 k |
+| diffusers `RMSNorm` | 1.9~2.2 ms | **~0.2 ms** | 6 趟 → 1 趟 |
+
+GPU 状态留痕：`1252 MHz / 1380 MHz（91%）`、`mem 877 MHz`、`pow 31 W`、`temp 38 ℃`；
+同卡 `copy_` 实测峰值带宽 **497~551 GB/s**（V100-32GB 标称 900，本机最高拿到 61%），
+所以上表的"等效带宽"要跟 500 GB/s 而不是 900 GB/s 比 —— 即便如此，
+非向量化路径仍然只有它的 **1/3**。

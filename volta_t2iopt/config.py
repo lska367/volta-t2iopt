@@ -203,6 +203,7 @@ def auto_config(capability: Capability, model_dtype: torch.dtype,
                                                             out_limit=50000.0, k_max=20))
         cfg.passes["attn_fp16"] = PassConfig(True)
         cfg.passes["decoder_fp16"] = PassConfig(True)
+        cfg.passes["fused_kernels"] = PassConfig(True)
         cfg.decoder_dtype = torch.float16
         why = (f"sm_{capability.sm} 没有 bf16 张量核、有 fp16 张量核："
                f"bf16-native 的模型会掉进 fp32 SIMT 回退")
@@ -216,7 +217,7 @@ def auto_config(capability: Capability, model_dtype: torch.dtype,
         cfg.notes.append("GEMM 需要在线自适应 2 的幂预缩放：激活量级依赖分辨率/步数/提示词，"
                          "静态 k 表在 512px 上会溢出")
     else:
-        for name in ("hybrid_linear", "attn_fp16", "decoder_fp16"):
+        for name in ("hybrid_linear", "attn_fp16", "decoder_fp16", "fused_kernels"):
             cfg.passes[name] = PassConfig(False)
         cfg.decoder_dtype = model_dtype
         if not bf16_native:

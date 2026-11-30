@@ -19,7 +19,8 @@ def test_preset_toml_is_parsed():
     cfg = OptimizerConfig.from_preset("v100_sm70", model_dtype="bfloat16")
     assert cfg.model_dtype == torch.bfloat16
     assert cfg.effective_decoder_dtype() == torch.float16
-    assert cfg.enabled_passes() == ["hybrid_linear", "attn_fp16", "decoder_fp16"]
+    assert cfg.enabled_passes() == ["hybrid_linear", "attn_fp16", "decoder_fp16",
+                                    "fused_kernels"]
     assert cfg.pass_config("hybrid_linear").get("out_limit") == 50000.0
 
 
@@ -31,7 +32,8 @@ def test_noop_preset_turns_everything_off():
 def test_env_disable_overrides_preset(monkeypatch):
     monkeypatch.setenv("VOLTA_T2IOPT_DISABLE", "hybrid_linear, attn_fp16")
     cfg = OptimizerConfig.from_preset("v100_sm70", model_dtype="bfloat16")
-    assert cfg.enabled_passes() == ["decoder_fp16"]
+    # fused_kernels 独立于 fp16 链路：RMSNorm 融合在 bf16 路径上同样有收益
+    assert cfg.enabled_passes() == ["decoder_fp16", "fused_kernels"]
 
 
 def test_env_enable_overrides_preset(monkeypatch):
@@ -43,7 +45,8 @@ def test_env_enable_overrides_preset(monkeypatch):
 def test_auto_uses_capability(monkeypatch):
     cfg = OptimizerConfig.from_preset("auto", capability=cap(), model_dtype="bfloat16")
     assert cfg.preset == "auto"
-    assert cfg.enabled_passes() == ["hybrid_linear", "attn_fp16", "decoder_fp16"]
+    assert cfg.enabled_passes() == ["hybrid_linear", "attn_fp16", "decoder_fp16",
+                                    "fused_kernels"]
 
 
 def test_unknown_preset_raises():
