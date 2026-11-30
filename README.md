@@ -298,7 +298,7 @@ example/              # 8 个渐进式使用案例（含引擎推理、HTTP 服�
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `sdxl-turbo` | `auto` | 全部自动关闭 | 6.23 | 1.79 | 553 | ±0.02% | 2.22 | 9.90 / 12.60 | 1297 MHz (94%) | 3 |
 
-> 说明：`sdxl-turbo` 原生精度为 `fp16`，`preset="auto"` 自动关闭全部 3 个 Pass，验证框架不会对已最优模型引入额外开销。原始记录见 `results/compare_z-image-turbo_{512,768,1024}_9step_full.json` 与 `results/bench_sdxl-turbo_auto_1024_4step_full.json`。
+> 说明：`sdxl-turbo` 原生精度为 `fp16`，`preset="auto"` 自动关闭全部 4 个 Pass，验证框架不会对已最优模型引入额外开销。原始记录见 `results/compare_z-image-turbo_{512,768,1024}_9step_full.json` 与 `results/bench_sdxl-turbo_auto_1024_4step_full.json`。
 
 ### 关键评估口径
 

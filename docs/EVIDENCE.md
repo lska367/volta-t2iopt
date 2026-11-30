@@ -96,7 +96,8 @@ volta-t2iopt bench --model sdxl-turbo
 | 基线 (`noop`) | 228.4 s | 1.00× | `bf16`（V100 回退至 `fp32` 模拟） |
 | S2 (`s2`) | 76.7 s | 2.98× | `HybridLinear`：`fp16` 权重 × `fp16` 输入 → `fp32` 累加 + **在线自适应 2 的幂预缩放** |
 | S3 (`s3`) | 46.4 s | 4.92× | SDPA 输入转 `fp16` → 命中 `fmha_cutlassF_f16_sm70` |
-| S4 (`v100_sm70`) | **42.3 s** | **5.40×** | VAE 解码转 `fp16`（`5.26 → 1.02 s`，对 `bf16` SSIM `0.99966`） |
+| S4 (`v100_sm70`) | 42.3 s | 5.40× | VAE 解码转 `fp16`（`5.26 → 1.02 s`，对 `bf16` SSIM `0.99966`） |
+| S5 (`+fused_kernels`) | **35.15 s** | **6.52×** | 点算子融合：`HybridLinear` 预缩放/反缩放 + RMSNorm（详见 §8） |
 
 > 质量验证：对 `fp32` 真值 SSIM 达到 **0.982**，高于 `bf16` 基线的 **0.968**（`fp16` 10 位尾数优于 `bf16` 8 位尾数）。
 
@@ -127,4 +128,74 @@ volta-t2iopt bench --preset noop
 | 144 | 3593.87 | **675.41** | **5.32×** | 4684 | ±0.05% | 14.10 / 17.50 | 0.9941 / 40.77 dB |
 | 200 | 5008.49 | **944.08** | **5.31×** | 4715 | ±0.02% | 14.10 / 17.50 | 0.9929 / 39.49 dB |
 
+> **口径**：本节是 S5（`fused_kernels`）之前的实测。S5 每 forward 固定省 `789 ms`（与步数无关），
+> 所以各行按 `−789 ms × steps` 校正；9 步已复测为 `35.15 s / 3806 ms`。见 §8。
+
 - **结论**：多步数下显存零泄漏（恒定 `14.10 / 17.50 GiB` vs 基线 `17.60 / 27.30 GiB`），长周期连续推理无热降频失稳（最高 `70 °C`，SM 时钟 `90%–99%`），200 步单张生成从 `83.5 min` 缩短至 `15.7 min`，且无任何 `inf/nan`。完整趋势图与原始字段说明见 [README](../README.md#3-z-image-turbo-多步数扩展与长周期稳定性102410249200-stepsnoop-vs-v100_sm70) 与 [基准测试协议](BENCHMARKING.md)。
+
+---
+
+## 8. S5 点算子融合实测（2026-11-30，`fused_kernels`）
+
+- **环境**：Tesla V100-PCIE-32GB（`sm_70`）、`torch 2.8.0+cu128`、`triton 3.4.0`、`diffusers 0.43.0`、CUDA 12.8、cuDNN 91002
+- **提交**：`9821d37`（实现）→ `00a1f71`（端到端验证）→ `9dfe55f`（收尾）
+- **改动**：新增 `volta_t2iopt/runtime/kernels.py`（五个 Triton 点算子）与 `passes/fused_ops.py`（替换 `HybridLinear` 的预缩放/反缩放 + `diffusers.RMSNorm.forward`）
+
+### 8.1 同机同日 A/B（`1024²` / 9 步，`warmup=1 + repeats=3`）
+
+| 构建 | 端到端 (s) | 每 forward (ms) | VAE (s) | 峰值显存 Alloc/Resv (GiB) | RSD | SM 时钟 |
+|---|---:|---:|---:|---:|---:|---|
+| `v100_sm70` − `fused_kernels` | 42.25 | 4595 | 0.89 | 14.10 / 17.50 | ±0.30% | 1290 MHz (93.5%) |
+| **`v100_sm70` + `fused_kernels`** | **35.15** | **3806** | 0.88 | 14.10 / 17.30 | ±0.21% | 1290 MHz (93.5%) |
+
+净收益 **1.20×（−7.10 s）**；对 bf16 基线 **6.52×**。
+多分辨率同步复测（`v100_sm70`，9 步）：`512²` `8.08 s / 873 ms`（6.80×）、`768²` `18.09 s / 1956 ms`（6.64×）。
+
+### 8.2 逐算子归因（单 block @4160 token，×32 ≈ 一次 forward，复刻误差 0.6%）
+
+| 段 | `v100_sm70` | **+S5** | 说明 |
+|---|---:|---:|---|
+| 4 个 GEMM 段（含包装） | 92.56 | **78.50** | 已等于同形状纯 `matmul` 下限（79.0） |
+| attention（cutlass fmha） | 33.15 | 34.30 | 未改动 |
+| RMSNorm ×6 | 12.69 | **2.20** | diffusers 版有 6 趟 `fp32` 上采样 |
+| RoPE ×2 | 1.43 | 1.49 | **只有 46 ms/forward**（早期文档记成 366 ms 是错的） |
+| 其余（silu-mul / adaLN / scale） | 1.58 | 1.45 | 已很便宜 |
+| **合计** | **143.7** | **119.9** | −16.6% |
+
+根因是两条 PyTorch 非向量化慢路径（32 MB 张量实测）：
+`x * 0维GPU张量` **213 GB/s**（同数据 `x * 2.0` 是 510 GB/s）、bf16↔fp16 `direct_copy` **178 GB/s**。
+融合 Triton 后分别达到 **0.121 ms（5.4×）/ 0.123 ms（4.4×）**；RMSNorm 1.9~2.2 ms → **~0.2 ms**。
+
+### 8.3 质量证据链
+
+| 证据 | 数值 |
+|---|---|
+| `HybridLinear` 融合 vs 原路径（同输入、放大到触发 `k>0`） | **逐位相同**，`max\|Δ\| = 0` |
+| 单 block 对拍（含 RMSNorm 融合） | `rel L2 1.53e-5`，无 `inf/nan`（`|out|` 峰值 262） |
+| 同配置重跑两次 | latent `relL2 = 0.000000`（pipeline 完全确定） |
+| 开/关 S5 出图（同种子，9 步，`1024²`） | latent `relL2 9.4e-2` / SSIM `0.973` |
+| 把 RMSNorm 差异**故意放大 250 倍** | 出图 SSIM `0.977`（与上一条同量级 → **指标饱和**） |
+
+结论：`fused_kernels` 的正确性判据在**算子级**（逐位 / `1e-5`），不在对另一档的出图 SSIM
+（本 pipeline 对任何数值改动放大约 `10³×`，与历史 S2/S3 的 `2.7e-2` / `0.978` 同档）。
+融合实现**刻意复刻 diffusers 的两次舍入**——第一版"少舍一次更准"反而让出图 SSIM 掉到 `0.977`。
+
+### 8.4 试过但没有收益的路线
+
+| 尝试 | 实测 |
+|---|---|
+| `torch.compile(mode="default" / "max-autotune-no-cudagraphs")` 包整个 block | `142.8 / 141.6 ms` vs eager `141.9 ms`（**1.00×**） |
+| `preferred_blas_library("cublaslt")` | qkv `19.16 → 19.18`、ffn_in `33.51 → 33.87 ms` |
+| 反缩放改 bf16 移位 | `0.536` vs `0.543 ms`（平） |
+
+### 8.5 复现
+
+```bash
+python scripts/deep_block.py segments     # 逐算子账本（bf16 / hybrid / +attn / +fused 四档）
+python scripts/deep_block.py linear       # 单 Linear 包装开销：纯 matmul vs 现状 vs 候选
+python scripts/deep_block.py verify       # 单 block 开/关 S5 对拍（rel L2 / inf / nan）
+python scripts/deep_block.py compile      # torch.compile 对照（1.00×）
+
+volta-t2iopt bench --preset v100_sm70 --size 1024 --steps 9 --tag s5
+VOLTA_T2IOPT_DISABLE=fused_kernels volta-t2iopt bench --preset v100_sm70 --size 1024 --steps 9 --tag s5_off
+```
