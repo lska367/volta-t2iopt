@@ -63,6 +63,7 @@ class Pass(ABC):
 | 1 | `hybrid_linear` | 先替换 GEMM：决定主干权重显存占用（转 `fp16`），后续 Pass 均在此基础上生效 |
 | 2 | `attn_fp16` | 全局函数重定向，与模块树结构解耦，放在结构改动之后 |
 | 3 | `decoder_fp16` | 仅作用于 VAE，与前两者正交（若加载时已按 `fp16` 加载则自动 no-op） |
+| 4 | `fused_kernels` | 作用于 `HybridLinear` 的预缩放/反缩放与 `diffusers.RMSNorm`；与前两者正交（`bf16` 路径上 RMSNorm 融合同样生效） |
 
 ### 回滚的显存权衡
 

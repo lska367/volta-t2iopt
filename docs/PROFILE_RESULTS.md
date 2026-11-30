@@ -291,3 +291,33 @@ GPU 状态留痕：`1252 MHz / 1380 MHz（91%）`、`mem 877 MHz`、`pow 31 W`�
 同卡 `copy_` 实测峰值带宽 **497~551 GB/s**（V100-32GB 标称 900，本机最高拿到 61%），
 所以上表的"等效带宽"要跟 500 GB/s 而不是 900 GB/s 比 —— 即便如此，
 非向量化路径仍然只有它的 **1/3**。
+
+### 8.1 端到端验证（`1024²` / 9 步，同机同日 A/B）
+
+| 构建 | 端到端 (s) | 每 forward (ms) | 相对 bf16 基线 |
+|---|---|---|---|
+| `noop`（bf16 基线，历史记录） | 229.17 | 24879 | 1.00× |
+| `v100_sm70` − `fused_kernels` | 42.25 | 4595 | 5.42× |
+| **`v100_sm70` + `fused_kernels`** | **35.15** | **3806** | **6.52×** |
+
+`512²` / `768²` 同步复测：`8.08 s`（873 ms/fwd，6.80×）/ `18.09 s`（1956 ms/fwd，6.64×）。
+峰值显存不变（`14.10 GiB` Allocated，Reserved `17.50 → 17.30 GiB`）。
+
+> 首张图会有约 `1 s` 的 Triton JIT（各 kernel 的第一份变体编译），之后常驻；
+> `bench` 的 warmup 轮会完全吸收它。`kernels.set_fast(False)` 或
+> `VOLTA_T2IOPT_DISABLE=fused_kernels` 可一键回到 PyTorch 路径做 A/B。
+
+### 8.2 三条否定结果（别重复踩）
+
+| 尝试 | 实测 | 结论 |
+|---|---|---|
+| `torch.compile(mode="default"/"max-autotune-no-cudagraphs")` 包整个 block | `142.8 / 141.6 ms` vs eager `141.9 ms` | **1.00×**，Inductor 在这张图上没拿到融合 |
+| `preferred_blas_library("cublaslt")` | qkv `19.16 → 19.18`、ffn_in `33.51 → 33.87 ms` | GEMM 已在下限 |
+| 反缩放改 bf16 移位（`o.to(bf16)*2^k` vs `o.float()*2^k → to(bf16)`） | `0.536` vs `0.543 ms` | 贵的不是精度路径，是那两次非向量化 copy |
+
+### 8.3 尚未修掉的口径缺口
+
+`validate --path <fp32 目录> --preset noop` **不能**真的跑 fp32：`load_optimized()` 用
+`adapter.native_dtype`（`bfloat16`）覆盖 preset dtype，`prepare_conditions()` 也恒按 `native_dtype`
+造条件张量（fp32 权重 × bf16 输入会直接报 dtype 错）。所以要复现 README 里"对 `fp32` 真值 SSIM"
+那条结论，需要给 `validate` 加 `--model-dtype` 并让条件张量跟随 —— 已记入待办。

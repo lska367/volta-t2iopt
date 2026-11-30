@@ -136,9 +136,15 @@ if HAVE_TRITON:
         x = tl.load(X + off, mask=m, other=0.0).to(tl.float32)
         var = tl.sum(x * x, 1) / n_cols
         y = x * (1.0 / tl.sqrt(var + eps))[:, None]
+        # ⚠️ 这里**故意**先舍到输出精度再乘 weight，复刻 diffusers 的两次舍入：
+        #    先"少舍一次更准"的写法会让端到端出图 SSIM 掉到 0.977（同种子），
+        #    因为扩散采样会把每层 ~0.4% 的差异放大。S5 的定位是"只换实现不改数值"。
+        y16 = y.to(OUT.dtype.element_ty)
         if HAS_W:
             w = tl.load(W + cols, mask=cols < n_cols, other=0.0).to(tl.float32)
-            y = y * w[None, :]
+            y = y16.to(tl.float32) * w[None, :]
+        else:
+            y = y16.to(tl.float32)
         tl.store(OUT + off, y.to(OUT.dtype.element_ty), mask=m)
 
 
@@ -146,14 +152,14 @@ def _grid(n: int, block: int) -> tuple[int]:
     return (triton.cdiv(n, block),)
 
 
-_MAX_BLOCK = 8192
+_BLOCK = 4096          # 固定 block：每种 kernel 只编译一份变体（JIT 成本 ~0.1 s/个）
 
 
 def _pick_block(n: int) -> int:
-    """挑一个 2 的幂 block（>=1024，<=8192），让 grid 足够大但不要太多小 kernel。"""
-    b = 1024
-    while b < _MAX_BLOCK and b < n:
-        b *= 2
+    """固定 4096（向量化带宽已经是满的，见 probes）；只在小张量上退到 2 的幂。"""
+    b = _BLOCK
+    while b > 256 and b > n:
+        b //= 2
     return b
 
 

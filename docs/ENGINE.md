@@ -2,7 +2,7 @@
 
 > ← 返回 [README](../README.md) · 相关文档：[架构设计](DESIGN.md) · [基准协议](BENCHMARKING.md) · [实测证据](EVIDENCE.md)
 
-`volta-t2iopt` 在底层精度迁移 Pass（`hybrid_linear` + `attn_fp16` + `decoder_fp16` + `vae_memory`）之上，封装了完整的 **Volta 专用文生图（T2I）推理引擎** 与 **零外部依赖 HTTP 服务层**。
+`volta-t2iopt` 在底层精度迁移 Pass（`hybrid_linear` + `attn_fp16` + `decoder_fp16` + `vae_memory`）与点算子融合 Pass（`fused_kernels`）之上，封装了完整的 **Volta 专用文生图（T2I）推理引擎** 与 **零外部依赖 HTTP 服务层**。
 
 ---
 
@@ -38,7 +38,7 @@ import volta_t2iopt as vt
 
 cfg = vt.EngineConfig(
     model="z-image-turbo",
-    preset="auto",                 # V100 自动启用 hybrid_linear + attn_fp16 + decoder_fp16
+    preset="auto",                 # V100 自动启用 hybrid_linear + attn_fp16 + decoder_fp16 + fused_kernels
     offload_text_encoder=True,     # 32GB V100 推荐：7.5GB TE 驻留 CPU，缓存未命中时按需换入
     prompt_cache_size=128,         # 内存 LRU 缓存编码结果
     enable_vae_slicing=True,       # 降低高分辨率 / 多图解码峰值显存
