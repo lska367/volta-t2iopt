@@ -56,8 +56,8 @@ noise_refiner.0.attention_norm2     max nan        ← 残差流已污染，后�
 |---|---|---|---|
 | SDXL / SDXL-Turbo 系 | `fp16` 原生 ✅ | **6.4 s** | 速度可达交互级，但画质属上一代 |
 | Z-Image-Turbo (6B) | `fp16` ❌ / `bf16` ✅ | **227 s**（优化后 **42.9 s**） | 画质优秀，原生 `bf16` 需近 4 分钟/张，经 `volta-t2iopt` 优化后可提速至 40 s 级 |
-| FLUX.2-klein-4B 等现代 DiT | 大概率同为 `bf16`-native | 未测 | 若裸 `fp16` 溢出，`bf16` 下约需 ~40 s |
-| Qwen-Image-2.1 / FLUX.2-dev / Krea-2 | 显存不足 | — | 权重/运行需求 30.7 / 108 / 33 GiB |
+| Qwen-Image-2.1-Turbo (7B) | `bf16` 原生；**T2I 可跑，需分段加载** | **265.0 s**（优化后 **38.8 s**） | 见 [§9](#9-qwen-image-21-turbo7b单流-ditbf16-native实测2026-12-05)：17.5 GB TE 与 14 GB DiT 不能同时驻留，「显存不足」的旧判断只对整条 pipeline 成立 |
+| FLUX.2-dev / Krea-2 | 显存不足 | — | 权重/运行需求 108 / 33 GiB（未测） |
 
 ---
 
@@ -218,3 +218,175 @@ volta-t2iopt validate --model-dtype float32 --preset noop --path ~/models/z-imag
 volta-t2iopt validate --preset v100_sm70 --size 512 --steps 2 --tag s5 --warmup 1 \
   --fp32-ref results/val_z-image-turbo_noop_512_2step_fp32ref
 ```
+
+---
+
+## 9. Qwen-Image-2.1-Turbo（7B 单流 DiT，`bf16`-native）实测（2026-12-05）
+
+- **环境**：Tesla V100-PCIE-32GB（`sm_70`）、`torch 2.8.0+cu128`、`CUDA 12.8`、`cuDNN 91002`、
+  `diffusers 0.43.0`、`transformers 5.24.1`；模型 `Qwen/Qwen-Image-2.1-Turbo`（ModelScope，bf16，磁盘 14.6 GB 主干 + 644 MB VAE + 17.5 GB TE）
+- **协议**：`--warmup 1 --repeats 3`，每档独立子进程，中位数口径；原始数据在 `results/bench_*qwen-image-2.1-turbo*.json`
+- **模型事实**（读 `diffusers` 源码确认，都是算账的前提）：
+  单流 32 层 DiT、`num_attention_heads=32 × head_dim=128`、`mlp_ratio=3` 的 SwiGLU、
+  `patch_size=1` 直接吃 16× VAE 的 64 通道 latent（`1024²` → `64×64=4096` token）；
+  引导走 `true_cfg_scale`（默认 `1.0` = 不启用 CFG，即每步 1 次 forward）；
+  `causal_condition=True` → 文本/条件图 token 的 KV 可跨步复用（`use_kv_cache=True`，第 1 步 prefill、其余只算目标图 token）；
+  8 步蒸馏表 `sample_sigmas` 存在 `model_index.json` 里（不是 `scheduler_config.json`），最后一步从 `0.4146` 直接跳 `0`。
+
+### 9.1 显存：TE 与 DiT 不能同时驻留（分段加载是硬约束，不是调优）
+
+| 组件 | 磁盘 | 加载后驻留 |
+|---|---:|---:|
+| `text_encoder`（Qwen3-VL 8.7B） | 17.5 GB | 16.3 GiB VRAM（bf16，单独上卡实测） |
+| `transformer`（7B DiT） | 14.6 GB | 13.9 GiB VRAM（含 644 MB VAE） |
+| 二者同时 | 32.1 GB | 30.2 GiB 权重 + `1024²` 激活 → **超过 32 GB**，且 CPU 侧仅 30 GB 内存 |
+
+因此接入方式是两条窄路径，`cache embeds` 与 `bench` 各走一条：
+
+- **条件构建**（`ModelAdapter.load_for_encoding`）：只加载 TE + `processor`，**不加载 DiT/VAE**。
+  实测加载 `9.0 s`、`16.3 GiB`，编码 5 条固定 prompt `4.9 s` → `1.5 MiB` 条件缓存。
+  若沿用默认的「整条 pipeline 加载」，会同时把 14 GB DiT 搬上卡、把 17.5 GB TE 搬进 30 GB 内存（swap），纯浪费。
+- **推理**：只加载 transformer + VAE（`13.9 GiB`，`11.9–12.7 s`），条件从缓存读（`prep_ms ≈ 10 ms`）。
+
+### 9.2 `bf16` 基线 vs `fp16` 优化（`1024²` / 8 步）
+
+| Preset | 端到端 (s) | 端到端加速 | 每 Forward (ms) | Forward 加速 | 离散度 (RSD) | VAE (s) | 峰值显存 Alloc/Resv (GiB) | n |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `noop`（原生 bf16） | 265.01 | 1.00× | 31894 | 1.00× | ±5.16% | 8.81 | 24.10 / 26.80 | 3 |
+| **`v100_sm70`** | **39.60** | **6.69×** | **4732** | **6.74×** | ±3.26% | **1.74** | **20.20 / 22.00** | 3 |
+| 同档静默重测（`_rerun`） | **38.82** | **6.83×** | **4638** | **6.88×** | ±0.19% | 1.71 | 20.20 / 22.00 | 3 |
+
+> 两个 `v100_sm70` 行不是重复劳动：A/B 那次的第 3 轮撞上热漂移（`4728/4732/5065 ms`，RSD ±3.26%），
+> `_rerun` 是冷却后单独复测（`4624.8/4638.4/4646.5 ms`，RSD ±0.19%）。对外引用建议用 `6.7–6.9×`。
+> `noop` 的 ±5.16% 同源：单次 forward 约 `30 s`，长跑必然被 `hw_slowdown / hw_power_brake` 降频位拖出几个百分点。
+
+- **Pass 全部命中**：`hybrid_linear` 232 个 `nn.Linear`、`attn_fp16` 62 处 `dispatch_attention_fn` 引用、
+  `decoder_fp16` 238 个 VAE 子模块（加载时即 fp16，pass 报 no-op）、`fused_kernels` 生效。
+- **显存同时下降 3.9 GiB**（24.10 → 20.20 GiB）：`bf16` 下 DiT 走 `fp32` SIMT 会产生 `fp32` 中间量，`fp16` 张量核路径没有。
+- **质量**：`validate --baseline <noop>` → **SSIM 0.99075 / PSNR 37.73 dB**（`mean|Δ| = 0.0046`）；
+  与 Z-Image 同样的口径问题在此适用：fp16 的 10 位尾数优于 bf16 的 8 位，两条数值路径的分叉不等于画质回归。
+  （`fp32` 真值参考跑不了：7B × fp32 = 28 GB，加激活超过 32 GB。）
+
+### 9.3 归因：GEMM 已到这张卡的可达上限
+
+`volta-t2iopt profile --preset v100_sm70 --size 1024 --steps 2 --no-layers`
+（`results/profile_v100_sm70_qwen-image-2.1-turbo_1024.json`）：
+
+| 分类 | 单次 forward (ms) | 占比 |
+|---|---:|---:|
+| `gemm` | 2942 | 64.0% |
+| `attn`（cutlass fmha） | 1128 | 24.5% |
+| `elt`（norm/RoPE/转换/残差） | 473 | 10.3% |
+| `other` | 55 | 1.2% |
+| **kernel 合计** | **4599** | 干净墙钟 `4547 ms/fwd`（profiler 口径 `6064 ms`） |
+
+与 FLOPs 对账（`1024²` / 8 步）：
+
+| 项 | 每步 FLOPs | 8 步合计 | 实测 | 达到 |
+|---|---:|---:|---:|---:|
+| GEMM（注意力 4 投影 + SwiGLU 3 矩阵，32 层） | 57.2 TFLOP | 458 TFLOP | 24.7 s | **18.5 TFLOPS** |
+| SDPA（32 头 × 4096 q × 4141 kv × 128d） | 8.9 TFLOP | 71 TFLOP | 9.4 s | 7.6 TFLOPS |
+
+卡上 `cublas` 的 fp16 GEMM 可达上限（同机实测，`4096³ / 4096×4096×12288 / 4096×12288×4096`）：
+**19.1–19.8 TFLOPS**（`bf16` 2.5、`fp32` 3.1；`cublas` 与 `cublasLt` 同值）。即
+**GEMM 段已达到可达上限的 95%**，`hybrid_linear` 的预缩放/反缩放（`amax` 归约 + 两次向量化往返）
+合计只占 `0.7 s / 24.7 s`——每层多一次归约的代价在这里可以忽略。
+
+结论：**这个模型在 V100 上就是 GEMM-roofline bound**。剩下的天花板只有两块：
+注意力内核效率（§9.4，sm_70 没有更好的可用内核）与 ~10% 的 elementwise 尾巴。
+
+### 9.4 注意力内核审计：sm_70 上没有更好的选择（已逐个实测）
+
+形状 `q=(1,4096,32,128)`、`kv=(1,4141,32,128)`、fp16，单层单步（278 GFLOP）：
+
+| 方案 | 耗时 | 吞吐 | 结论 |
+|---|---:|---:|---|
+| `diffusers` 默认 → `SDPBackend.EFFICIENT_ATTENTION`（`fmha_cutlassF_f16_32x128_rf_sm70`） | **32.7 ms** | **8.4 TFLOPS** | 当前采用 |
+| `_native_cudnn` | — | — | `cuDNN MHA only supports sm80–sm121`，直接报 no kernel |
+| `_native_math` | 159.6 ms | 1.7 TFLOPS | 4.9× 慢 |
+| `flex_attention` + `torch.compile`（Triton） | 1670–3035 ms | 0.1–0.2 TFLOPS | `BLOCK_M=64/128,D=128` 直接 `OutOfMemory: triton_tem_fused`，降块后慢到不可用 |
+| 自写 Triton FA2（`BLOCK_M×BLOCK_N = 64×64 / 64×32 / 32×64 / 128×32`） | 474–3793 ms | 0.1–0.6 TFLOPS | 结果正确（`max|Δ| 1e-4`），但 **Triton 在 sm_70 上不给 `tl.dot` 发 HMMA**，退化成 FP32 SIMT |
+| `flash-attn` / `xformers` | — | — | 未安装；`flash-attn` 要求 sm80+，`xformers` 的 mem-efficient 与 PyTorch 内置是同一份 cutlass 内核 |
+
+也就是说 `attn_fp16` 已经是 sm_70 上的最优解：**137.5 → 30.1 ms**（Z-Image 形状）与这里
+`math → efficient` 的 4.9× 是同一件事。要在 V100 上再快，只能自己写 mma.884 的 CUDA 内核（不在本库范围）。
+
+### 9.5 VAE 解码：`fp16` 是唯一有效开关，cudnn 调优无效
+
+`(1,64,1,64,64)` → `1024²`，单次解码：
+
+| 配置 | 耗时 | 说明 |
+|---|---:|---|
+| `bf16`（基线） | 8.52 s | 五倍于 fp16 |
+| **`fp16`（`decoder_fp16`）** | **1.66 s** | 46 个 conv 占 1.22 s，`copy_` 0.19 s，dtype 转换 0.08 s |
+| `fp16` + `torch.backends.cudnn.benchmark=True` | 1.67 s | 无变化（cuDNN 启发式已选到同一批 kernel） |
+| `fp16` + `channels_last` | 2.37 s | 更差（cuDNN 内部本就按 NHWC 跑，外部换布局只多两次转置） |
+| pipeline 内实测（`1024²`/8 步） | 1.71 s | 占端到端 4.4%；`768²` `0.95 s`、`512²` `0.41 s` |
+
+这个 VAE 是 64 通道、16× 下采样的视频 VAE（`QwenImage21CausalConv3d` 实际按 2D 卷积跑单帧），
+比 Z-Image 的 VAE 重一倍（`1.71 s` vs `0.88 s`），与「解码属带宽密集型」的既有结论一致。
+
+### 9.6 少步数：必须从蒸馏表里抽，不能换线性表（step 4/6 实测）
+
+Turbo checkpoint 的 `sample_sigmas` 是蒸馏出来的轨迹，特征是「前段平坦、最后一步 `0.4146 → 0`」。
+早先的实现在步数不等于 8 时直接 `np.linspace(1, 1/steps, steps)`，收尾项变成 `0.25`（4 步）——
+模型训练里从没走过这段。现在改为**从官方表等距抽取**（首尾必选），同种子对比 8 步参考图：
+
+| 步数 | sigma 来源 | 端到端 (s) | 每 Forward (ms) | vs 8 步 SSIM | vs 8 步 PSNR |
+|---:|---|---:|---:|---:|---:|
+| 4 | `linspace(1, 1/4)`（旧） | 19.98 | 4574 | 0.6744 | 17.18 dB |
+| 4 | **官方表等距抽取（新）** | **19.89** | **4543** | **0.8941** | **23.68 dB** |
+| 6 | `linspace(1, 1/6)`（旧） | 29.32 | 4604 | 0.6826 | 17.59 dB |
+| 6 | **官方表等距抽取（新）** | **29.22** | **4588** | **0.9595** | **29.42 dB** |
+
+- **零成本质量收益**：延迟不变（每 forward 由 4096 token 的 GEMM 决定，与步数无关），SSIM 提升 **+0.22 / +0.28**。
+- 判据口径：这里是「同一模型、更少步数」的自比，不适用 `min_ssim=0.98` 门限（diffusion 少走几步必然分叉），
+  但 6 步 `0.9595 / 29.42 dB` 已足以支撑「要快 1/4 就砍到 6 步」的工程决策。
+- 步数多于 8 时按官方表线性补点（`np.interp`）。**这不代表质量更好**：蒸馏只有 8 步，多出来的步只是把同一条 β 曲线切细。
+
+### 9.7 分辨率与步数扫描（`v100_sm70`）
+
+| 分辨率 | token 数 | 每 Forward (ms) | s/forward/1k token | 端到端 (s) | VAE (s) | 峰值显存 Alloc/Resv (GiB) | RSD | n |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `512²` | 1024 | 1034 | 1.01 | 8.69 | 0.41 | 15.50 / 16.00 | ±0.17% | 3 |
+| `768²` | 2304 | 2372 | 1.03 | 19.93 | 0.95 | 17.50 / 18.60 | ±0.17% | 3 |
+| `1024²` | 4096 | 4638 | 1.13 | 38.82 | 1.71 | 20.20 / 22.00 | ±0.19% | 3 |
+
+单 token 成本随分辨率 **超线性**上涨（1.01 → 1.13 ms/token）：GEMM 与 token 数线性，
+但 SDPA 是 `O(n²)`（`4096` token 时占 24.5%）。`1024²` 是官方默认档，`768²` 是这块卡上的性价比档（`1024²` 的一半时间、72% 线性尺度）。
+
+### 9.8 复现命令
+
+```bash
+# 1) 条件缓存（只加载 17.5 GB 的 Qwen3-VL，不碰 14 GB DiT）
+volta-t2iopt cache embeds --model qwen-image-2.1-turbo
+
+# 2) A/B（分进程，避免显存状态互相污染）
+volta-t2iopt bench --model qwen-image-2.1-turbo --compare noop v100_sm70 \
+  --size 1024 --steps 8 --warmup 1 --repeats 3 --tag ab --markdown
+
+# 3) 质量门限（对 bf16 基线）
+volta-t2iopt validate --model qwen-image-2.1-turbo --preset v100_sm70 \
+  --size 1024 --steps 8 --warmup 1 --tag q \
+  --baseline results/bench_qwen-image-2.1-turbo_noop_1024_8step_ab
+
+# 4) 算子归因 / 分辨率步数扫描
+volta-t2iopt profile --model qwen-image-2.1-turbo --preset v100_sm70 --size 1024 --steps 2 --no-layers
+volta-t2iopt bench --model qwen-image-2.1-turbo --preset v100_sm70 --sizes 512 768 1024 --steps 8 \
+  --warmup 1 --repeats 3 --skip-existing
+volta-t2iopt bench --model qwen-image-2.1-turbo --preset v100_sm70 --size 1024 \
+  --steps-list 4 6 8 --warmup 1 --repeats 3 --skip-existing
+```
+
+### 9.9 已知边界
+
+- **TE 不能与 DiT 同驻**：想省掉条件缓存那一次 15 s 的编码，就得同时放 30.2 GiB 权重到 32 GB 卡上，不可行。
+- **`true_cfg_scale > 1` 需要负向条件**：每步会变成 2 次 forward（`diffusers` 会以 `negative_prompt` 为准）。
+  本库的 `run()` 支持透传 `negative_prompt_embeds`，但**未实测**其延迟与画质（默认 `1.0` 关闭 CFG，与官方 Turbo 用法一致）。
+- **图生图 / 参考图未支持**：`QwenImage21Pipeline` 的 `image=` 会走 Qwen3-VL 视觉塔，
+  需要 TE 在推理期驻留（同 §9.1 的显存冲突），`supports_reference_image=False`。
+- **`torch.compile` 未验证**：`flex_attention` 路径在 sm_70 上编译即 OOM（§9.4）；
+  `torch.compile` 整块在 Z-Image 上是 `1.00×`（§8.5），本模型未单独重测。
+- **绝对数字受降频位影响**：全程 `hw_slowdown / hw_power_brake` 置位、满载 `SM 1230–1372 MHz`、`功耗 47–83 W`（仅为 250 W 上限的 19–33%）。
+  这台机器上 `fp16` GEMM 上限就是 `19–20 TFLOPS`（历史记录同样是 `21.5 TFLOPS`），所以「GEMM 到顶」的结论对本卡成立，
+  **不能外推成「V100 只有 20 TFLOPS」**。

@@ -3,11 +3,11 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch 2.0–2.8](https://img.shields.io/badge/PyTorch-2.0--2.8%20(cu128)-ee4c2c.svg)](https://pytorch.org/)
 [![Target GPU](https://img.shields.io/badge/GPU-Volta%20%2F%20Turing%20(sm__70%2F75)-76b900.svg)](#环境要求与安装)
-[![Tests](https://img.shields.io/badge/tests-142%20passed%20(CPU--only)-brightgreen.svg)](#开发与测试)
+[![Tests](https://img.shields.io/badge/tests-151%20passed%20(CPU--only)-brightgreen.svg)](#开发与测试)
 
 > **面向 pre-Ampere GPU（Volta / Turing）优化的文生图（T2I）推理引擎：将 `bf16`-native 扩散模型安全迁移至 `fp16` Tensor Core，并提供完整推理调度、Prompt 缓存与 OpenAI 兼容 HTTP 服务。**
 
-`volta-t2iopt` 专注解决一个明确的硬件—模型失配问题：**现代 `bf16`-native DiT 模型（如 Z-Image-Turbo、FLUX.1、SD3/3.5）运行在仅具备 `fp16` Tensor Core 的 Volta 显卡上时，会回退到 `fp32` SIMT 执行，损失近 9× 算力。**
+`volta-t2iopt` 专注解决一个明确的硬件—模型失配问题：**现代 `bf16`-native DiT 模型（如 Z-Image-Turbo、Qwen-Image-2.1-Turbo、FLUX.1、SD3/3.5）运行在仅具备 `fp16` Tensor Core 的 Volta 显卡上时，会回退到 `fp32` SIMT 执行，损失近 9× 算力。**
 
 本项目提供从底层优化到上层服务的完整闭环：**硬件能力探针 → 可组合/可回滚优化 Pass → 单卡防 OOM 推理引擎（LRU 缓存 / TE CPU-Offload / 有界调度） → OpenAI 兼容 HTTP 服务 → 端到端基准测试与质量门限**。
 
@@ -17,6 +17,11 @@ bf16 基线 229.17 s  ──►  volta-t2iopt 36.48 s（6.28× 端到端加速�
 每 Forward 24879 ms ──► 3955 ms（6.29×）
 图像质量（vs fp32 真值）：SSIM 0.968 ──► 0.982（无 inf/nan）
 点算子融合（S5）是**逐位等价**的：开/关它，同种子出图**逐像素相同**
+
+Tesla V100-32GB (sm_70) · Qwen-Image-2.1-Turbo 7B DiT · 1024×1024 / 8 steps
+bf16 基线 265.01 s  ──►  volta-t2iopt 38.82 s（6.83× 端到端加速，±0.19%，显存保留 26.8 → 22.0 GiB）
+每 Forward 31894 ms ──► 4638 ms（6.88×）· 质量 vs bf16 基线：SSIM 0.991 / PSNR 37.7 dB
+GEMM 段已达本卡 cublas 可达上限的 95%（18.5 / 19.4 TFLOPS）· 注意力内核审计见 docs/EVIDENCE.md §9.4
 ```
 
 ---
@@ -163,7 +168,7 @@ with vt.optimize(pipe, preset="auto") as sess:
 | Preset | 启用 Pass | 用途 |
 |---|---|---|
 | `auto` | 由 `capability` 探针动态推导 | 默认推荐；按硬件与模型原生精度自动决定 |
-| `v100_sm70` | `hybrid_linear` + `attn_fp16` + `decoder_fp16` | V100 (`sm_70`) 实测最优档 |
+| `v100_sm70` | `hybrid_linear` + `attn_fp16` + `decoder_fp16` + `fused_kernels` | V100 (`sm_70`) 实测最优档 |
 | `s3` | `hybrid_linear` + `attn_fp16` | 消融档：保留 VAE 为 `bf16` |
 | `s2` | `hybrid_linear` | 消融档：仅迁移 GEMM |
 | `noop` | 无 | 纯基线，用于 A/B 对照 |
@@ -214,7 +219,7 @@ volta_t2iopt/
 ├── config.py         # OptimizerConfig、preset 解析、环境变量覆盖与 auto 推导
 ├── presets/          # v100_sm70 | s3 | s2 | noop (.toml)
 ├── passes/           # Pass 协议 + hybrid_linear | attn_fp16 | decoder_fp16 | fused_ops | vae_memory
-├── models/           # ModelAdapter 协议 + zimage | flux | sd3 | sdxl | generic
+├── models/           # ModelAdapter 协议 + zimage | qwen_image_21 | flux | sd3 | sdxl | generic
 ├── runtime/          # loader / cache / timing (CUDA event) / env (GPU 状态留痕) / kernels (Triton 点算子) / generate
 ├── engine/           # VoltaT2IEngine、PromptEmbedCache (LRU)、InferenceScheduler (有界 FIFO)
 ├── serving/          # 零依赖 HTTP 服务（原生 + OpenAI Images API）与 T2IClient
@@ -303,6 +308,31 @@ example/              # 8 个渐进式使用案例（含引擎推理、HTTP 服�
 | `sdxl-turbo` | `auto` | 全部自动关闭 | 6.23 | 1.79 | 553 | ±0.02% | 2.22 | 9.90 / 12.60 | 1297 MHz (94%) | 3 |
 
 > 说明：`sdxl-turbo` 原生精度为 `fp16`，`preset="auto"` 自动关闭全部 4 个 Pass，验证框架不会对已最优模型引入额外开销。原始记录见 `results/compare_z-image-turbo_{512,768,1024}_9step_full.json` 与 `results/bench_sdxl-turbo_auto_1024_4step_full.json`。
+
+### 5. Qwen-Image-2.1-Turbo（7B `bf16`-native，`1024×1024 / 8 steps`）
+
+模型自带 17.5 GB 的 Qwen3-VL 文本编码器与 14.6 GB 的 7B DiT，两者**不能同时驻留 32 GB V100**，
+所以接入方式是两条窄路径：`cache embeds` 只加载 TE（`9.0 s / 16.3 GiB`），`bench` 只加载 DiT + VAE（`11.9 s / 13.9 GiB`）。
+
+| Preset | 端到端 (s) | 端到端加速 | 每 Forward (ms) | Forward 加速 | RSD | VAE (s) | 峰值显存 Alloc/Resv (GiB) | n |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `noop` (baseline) | 265.01 | 1.00× | 31894 | 1.00× | ±5.16% | 8.81 | 24.10 / 26.80 | 3 |
+| **`v100_sm70`** | **38.82** | **6.83×** | **4638** | **6.88×** | **±0.19%** | **1.71** | **20.20 / 22.00** | 3 |
+
+| 分辨率 | 每 Forward (ms) | 端到端 (s) | VAE (s) | 峰值显存 Alloc/Resv (GiB) |
+|---|---:|---:|---:|---:|
+| `512²` | 1034 | 8.69 | 0.41 | 15.50 / 16.00 |
+| `768²` | 2372 | 19.93 | 0.95 | 17.50 / 18.60 |
+| `1024²` | 4638 | 38.82 | 1.71 | 20.20 / 22.00 |
+
+- **归因**：GEMM 64.0% / 注意力（cutlass fmha）24.5% / elementwise 10.3%。
+  GEMM 段实测 `18.5 TFLOPS`，而这块卡上 `cublas` 的 fp16 GEMM 可达上限是 `19.1–19.8 TFLOPS`（同机微基准）
+  —— 即 **GEMM 已到 roofline 的 95%**，剩下的是注意力内核效率（sm_70 没有比 mem-efficient 更好的可用内核，
+  `cuDNN` 要求 sm80+、`flash-attn` 不支持 Volta、Triton 在 sm_70 上不给 `tl.dot` 发 HMMA，均已在 EVIDENCE 里逐个实测）。
+- **零成本质量优化**：少步数时必须从蒸馏表 `sample_sigmas` 里**等距抽取**，不能换成线性表。
+  同种子对比 8 步参考图：4 步 `SSIM 0.6744 → 0.8941`（`17.18 → 23.68 dB`）、6 步 `0.6826 → 0.9595`（`17.59 → 29.42 dB`），延迟不变。
+
+> 完整归因表、注意力内核审计、VAE 与显存分析、复现命令见 [`docs/EVIDENCE.md` §9](docs/EVIDENCE.md#9-qwen-image-21-turbo7b单流-ditbf16-native实测2026-12-05)。
 
 ### 关键评估口径
 
