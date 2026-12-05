@@ -77,6 +77,10 @@ def test_step_recorder_intervals_and_latent_capture():
     lat = torch.ones(1, 2)
     for step in range(3):
         rec(pipe=None, step=step, timestep=step, kwargs={"latents": lat * (step + 1)})
+    if torch.cuda.is_available():
+        # `Mark` 用 CUDA event：机器上另有进程占满 GPU 时 event 可能还没完成，
+        # 不 sync 直接 elapsed_time 会抛 “Both events must be completed”。
+        torch.cuda.synchronize()
     assert rec.calls == 3
     assert len(rec.intervals()) == 3
     assert rec.latents is not None and float(rec.latents[0, 0]) == 3.0
