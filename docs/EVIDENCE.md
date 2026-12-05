@@ -224,7 +224,7 @@ volta-t2iopt validate --preset v100_sm70 --size 512 --steps 2 --tag s5 --warmup 
 ## 9. Qwen-Image-2.1-Turbo（7B 单流 DiT，`bf16`-native）实测（2026-12-05）
 
 - **环境**：Tesla V100-PCIE-32GB（`sm_70`）、`torch 2.8.0+cu128`、`CUDA 12.8`、`cuDNN 91002`、
-  `diffusers 0.43.0`、`transformers 5.24.1`；模型 `Qwen/Qwen-Image-2.1-Turbo`（ModelScope，bf16，磁盘 14.6 GB 主干 + 644 MB VAE + 17.5 GB TE）
+  `diffusers 0.43.0`、`transformers 5.24.1`；模型 `Qwen/Qwen-Image-2.1-Turbo`（ModelScope，bf16；磁盘 14.2 GB 主干 + 644 MB VAE + 17.5 GB TE）
 - **协议**：`--warmup 1 --repeats 3`，每档独立子进程，中位数口径；原始数据在 `results/bench_*qwen-image-2.1-turbo*.json`
 - **模型事实**（读 `diffusers` 源码确认，都是算账的前提）：
   单流 32 层 DiT、`num_attention_heads=32 × head_dim=128`、`mlp_ratio=3` 的 SwiGLU、
@@ -238,8 +238,8 @@ volta-t2iopt validate --preset v100_sm70 --size 512 --steps 2 --tag s5 --warmup 
 | 组件 | 磁盘 | 加载后驻留 |
 |---|---:|---:|
 | `text_encoder`（Qwen3-VL 8.7B） | 17.5 GB | 16.3 GiB VRAM（bf16，单独上卡实测） |
-| `transformer`（7B DiT） | 14.6 GB | 13.9 GiB VRAM（含 644 MB VAE） |
-| 二者同时 | 32.1 GB | 30.2 GiB 权重 + `1024²` 激活 → **超过 32 GB**，且 CPU 侧仅 30 GB 内存 |
+| `transformer`（7B DiT） | 14.2 GB | 13.9 GiB VRAM（transformer + VAE 合计） |
+| 二者同时 | 32.3 GB | 30.2 GiB 权重 + `1024²` 激活 → **超过 32 GB**，且 CPU 侧仅 30 GB 内存 |
 
 因此接入方式是两条窄路径，`cache embeds` 与 `bench` 各走一条：
 
@@ -367,7 +367,7 @@ Turbo checkpoint 的 `sample_sigmas` 是蒸馏出来的轨迹，特征是「前�
 | `1024²` | 4096 | 4638 | 1.13 | 38.82 | 1.71 | 20.20 / 22.00 | ±0.19% | 3 |
 
 单 token 成本随分辨率 **超线性**上涨（1.01 → 1.13 ms/token）：GEMM 与 token 数线性，
-但 SDPA 是 `O(n²)`（`4096` token 时占 24.5%）。`1024²` 是官方默认档，`768²` 是这块卡上的性价比档（`1024²` 的一半时间、72% 线性尺度）。
+但 SDPA 是 `O(n²)`（`4096` token 时占一次 8 步生成的 25.7%）。`1024²` 是官方默认档，`768²` 是这块卡上的性价比档（`1024²` 的一半时间、72% 线性尺度）。
 
 ### 9.8 复现命令
 
@@ -397,7 +397,8 @@ python scripts/phase_qwen21.py --preset v100_sm70 --size 1024 --steps 8
 
 ### 9.9 已知边界
 
-- **TE 不能与 DiT 同驻**：想省掉条件缓存那一次 15 s 的编码，就得同时放 30.2 GiB 权重到 32 GB 卡上，不可行。
+- **TE 不能与 DiT 同驻**：想省掉条件缓存那一次编码（实测 `9.0 s` 加载 + `4.9 s` 编码），
+  就得同时把 30.2 GiB 权重放进 32 GB 卡上，不可行。
 - **`true_cfg_scale > 1` 需要负向条件**：每步会变成 2 次 forward（`diffusers` 会以 `negative_prompt` 为准）。
   本库的 `run()` 支持透传 `negative_prompt_embeds`，但**未实测**其延迟与画质（默认 `1.0` 关闭 CFG，与官方 Turbo 用法一致）。
 - **图生图 / 参考图未支持**：`QwenImage21Pipeline` 的 `image=` 会走 Qwen3-VL 视觉塔，
