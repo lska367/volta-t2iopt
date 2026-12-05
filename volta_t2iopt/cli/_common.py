@@ -6,7 +6,8 @@ import argparse
 
 
 def add_model_args(p: argparse.ArgumentParser, *, preset_default: str = "auto") -> None:
-    p.add_argument("--model", default="z-image-turbo", help="z-image-turbo | sdxl-turbo | 权重目录")
+    p.add_argument("--model", default="z-image-turbo",
+                   help="z-image-turbo | qwen-image-2.1-turbo | sdxl-turbo | 权重目录")
     p.add_argument("--path", default=None, help="显式权重目录（默认按模型名到 cache_root 找）")
     p.add_argument("--preset", default=preset_default, help="auto | v100_sm70 | noop | *.toml")
     p.add_argument("--model-dtype", default=None,

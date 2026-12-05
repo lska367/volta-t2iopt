@@ -112,8 +112,10 @@ def build_prompt_embeds(adapter: ModelAdapter, *, weights_dir: Path | None = Non
     for name, prompt in PROMPTS:
         cond = adapter.encode(pipe, prompt, device=device)
         payload["embeds"][name] = dict(
-            tensors=[t.detach().to("cpu", dtype) for t in cond.tensors],
-            extras={k: (v.detach().to("cpu", dtype) if torch.is_tensor(v) else v)
+            tensors=[t.detach().to("cpu", dtype if t.is_floating_point() else t.dtype)
+                     for t in cond.tensors],
+            extras={k: (v.detach().to("cpu", dtype if v.is_floating_point() else v.dtype)
+                        if torch.is_tensor(v) else v)
                     for k, v in cond.extras.items()},
         )
         if verbose:
@@ -184,8 +186,10 @@ def load_conditions(adapter: ModelAdapter, prompt: str, *, dtype: torch.dtype | 
     if isinstance(item, list):          # 旧格式：直接是 list[tensor]
         item = dict(tensors=item, extras={})
 
-    def _move(t):                   # 上转只在 dtype 不同的时候发生（同精度是 no-op）
-        return t.to(device=device, dtype=dt) if torch.is_tensor(t) else t
+    def _move(t):                   # 上转只在 dtype 不同的时候发生（同精度是 no-op）；掩码保持整数/布尔
+        if not torch.is_tensor(t):
+            return t
+        return t.to(device=device, dtype=dt) if t.is_floating_point() else t.to(device=device)
 
     return GenerationConditions(prompt=key,
                                 tensors=[_move(t) for t in item["tensors"]],

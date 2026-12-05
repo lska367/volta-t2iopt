@@ -33,9 +33,15 @@ class GenerationConditions:
     extras: dict[str, Any] = field(default_factory=dict)
 
     def to(self, device: str | torch.device, dtype: torch.dtype | None = None) -> "GenerationConditions":
-        self.tensors = [t.to(device=device, dtype=dtype or t.dtype) for t in self.tensors]
-        self.extras = {k: (v.to(device=device, dtype=dtype or v.dtype) if torch.is_tensor(v) else v)
-                       for k, v in self.extras.items()}
+        self.tensors = [
+            t.to(device=device, dtype=(dtype or t.dtype) if t.is_floating_point() else t.dtype)
+            for t in self.tensors
+        ]
+        self.extras = {
+            k: (v.to(device=device, dtype=(dtype or v.dtype) if v.is_floating_point() else v.dtype)
+                if torch.is_tensor(v) else v)
+            for k, v in self.extras.items()
+        }
         return self
 
     def clone_cpu(self) -> "GenerationConditions":

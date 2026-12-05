@@ -7,6 +7,7 @@ from pathlib import Path
 from .base import GenerationConditions, ModelAdapter, WeightCacheSpec
 from .flux import FluxAdapter
 from .generic import GenericAdapter
+from .qwen_image_21 import QwenImage21Adapter
 from .sd3 import SD3Adapter
 from .sdxl import SDXLAdapter
 from .zimage import ZImageAdapter
@@ -14,6 +15,10 @@ from .zimage import ZImageAdapter
 REGISTRY: dict[str, type[ModelAdapter]] = {
     "z-image-turbo": ZImageAdapter,
     "zimage": ZImageAdapter,
+    "qwen-image-2.1-turbo": QwenImage21Adapter,
+    "qwen-image-2.1": QwenImage21Adapter,
+    "qwen2.1": QwenImage21Adapter,
+    "qwenimage21": QwenImage21Adapter,
     "sdxl-turbo": SDXLAdapter,
     "sdxl": SDXLAdapter,
     "flux-schnell": FluxAdapter,
@@ -24,6 +29,7 @@ REGISTRY: dict[str, type[ModelAdapter]] = {
 
 _BY_CLASS = {
     "ZImagePipeline": ZImageAdapter,
+    "QwenImage21Pipeline": QwenImage21Adapter,
     "StableDiffusionXLPipeline": SDXLAdapter,
     "FluxPipeline": FluxAdapter,
     "StableDiffusion3Pipeline": SD3Adapter,
@@ -62,5 +68,5 @@ def detect_adapter(pipe) -> ModelAdapter:
 
 
 __all__ = ["ModelAdapter", "WeightCacheSpec", "GenerationConditions", "GenericAdapter",
-           "FluxAdapter", "SD3Adapter", "SDXLAdapter", "ZImageAdapter",
+           "FluxAdapter", "QwenImage21Adapter", "SD3Adapter", "SDXLAdapter", "ZImageAdapter",
            "REGISTRY", "get_adapter", "detect_adapter"]
