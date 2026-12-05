@@ -103,9 +103,9 @@ def build_prompt_embeds(adapter: ModelAdapter, *, weights_dir: Path | None = Non
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
     tick = Tick()
-    pipe = adapter.load(path=weights_dir, model_dtype=dtype, decoder_dtype=dtype,
-                        device=device, with_text_encoder=True, verbose=verbose)
-    tick("加载整条 pipeline（含 TE）")
+    pipe = adapter.load_for_encoding(path=weights_dir, model_dtype=dtype,
+                                     device=device, verbose=verbose)
+    tick("加载文本编码器")
 
     payload: dict[str, Any] = {"prompts": dict(PROMPTS), "from_dtype": dtype_name(dtype),
                                "embeds": {}}

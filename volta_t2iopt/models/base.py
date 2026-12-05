@@ -74,6 +74,17 @@ class ModelAdapter(ABC):
              with_text_encoder: bool = False, verbose: bool = True):
         """返回 pipeline。`with_text_encoder=False` 时 TE 为 None，调用必须传预计算的条件。"""
 
+    def load_for_encoding(self, *, path: Any = None, model_dtype: torch.dtype = torch.bfloat16,
+                          device: str = "cuda", verbose: bool = True):
+        """只加载「能把 prompt 编码成条件」所需的最小集合（构建条件缓存专用）。
+
+        默认实现就是整条 pipeline（含 TE）——对 TE 只有几 GB 的模型，多付一点加载时间没关系。
+        大 TE + 大主干放不进同一张卡/同一份内存的模型（如 17.5 GB Qwen3-VL + 14 GB DiT
+        在 32 GB V100 上）要覆盖这个方法，否则 `cache embeds` 会在加载阶段就 OOM/swap。
+        """
+        return self.load(path=path, model_dtype=model_dtype, decoder_dtype=model_dtype,
+                         device=device, with_text_encoder=True, verbose=verbose)
+
     # --- 结构 ---
     @abstractmethod
     def denoiser(self, pipe) -> torch.nn.Module:

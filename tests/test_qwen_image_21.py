@@ -279,3 +279,45 @@ def test_conditions_preserve_non_float_mask_dtype(monkeypatch, tmp_path: Path):
     loaded = rt_cache.load_conditions(QwenImage21Adapter(), "portrait", dtype=torch.float32, device="cpu")
     assert loaded.tensors[0].dtype is torch.float32
     assert loaded.extras["prompt_embeds_mask"].dtype is torch.long
+
+
+def test_load_for_encoding_only_loads_text_encoder(monkeypatch, tmp_path: Path):
+    """`cache embeds` 的专用加载路径：17.5 GB TE 单独上卡，不碰 14 GB DiT / VAE。"""
+    from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+
+    te_mock = _FakeQwen3VL(32)
+    monkeypatch.setattr(Qwen3VLProcessor, "from_pretrained", staticmethod(lambda *a, **kw: _FakeProcessor()))
+    monkeypatch.setattr(Qwen3VLForConditionalGeneration, "from_pretrained",
+                        staticmethod(lambda *a, **kw: te_mock))
+    (tmp_path / "processor").mkdir()
+    (tmp_path / "text_encoder").mkdir()
+
+    pipe = QwenImage21Adapter().load_for_encoding(
+        path=tmp_path, model_dtype=torch.bfloat16, device="cpu", verbose=False
+    )
+    assert pipe.text_encoder is te_mock
+    assert pipe.transformer is None and pipe.vae is None
+    assert pipe.processor is not None
+    # TE 不在 GPU 上时也要能编码（build_prompt_embeds 在 CPU 测试里跑这条路）
+    cond = QwenImage21Adapter().encode(pipe, "a cat", device="cpu")
+    assert cond.tensors[0].shape == (1, 4, 32)
+
+
+def test_build_prompt_embeds_uses_encoding_only_loader(monkeypatch, tmp_path: Path):
+    """构建条件缓存走 `load_for_encoding`，不再把整条 pipeline 读进来。"""
+    monkeypatch.setenv("VOLTA_T2IOPT_CACHE", str(tmp_path))
+    pipe = _tiny_qwen21_pipe(with_te=True)
+    adapter = QwenImage21Adapter()
+    seen: dict = {}
+
+    def fake_load(**kwargs):
+        seen.update(kwargs)
+        return pipe
+
+    monkeypatch.setattr(adapter, "load_for_encoding", fake_load)
+    path = rt_cache.build_prompt_embeds(adapter, dtype=torch.bfloat16, device="cpu", verbose=False)
+    assert seen.get("device") == "cpu"
+    assert path.exists()
+    cond = rt_cache.load_conditions(adapter, "portrait", dtype=torch.bfloat16, device="cpu")
+    assert cond.tensors[0].shape == (1, 4, 32)
+

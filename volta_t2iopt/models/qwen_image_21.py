@@ -141,6 +141,45 @@ class QwenImage21Adapter(ModelAdapter):
                   f"{time.time() - t0:.1f} s | 显存 {alloc:.1f} GiB", flush=True)
         return pipe
 
+    def load_for_encoding(self, *, path: Any = None, model_dtype: torch.dtype = torch.bfloat16,
+                          device: str = "cuda", verbose: bool = True):
+        """只加载 Qwen3-VL text encoder + processor，不碰 14 GB 的 DiT 与 VAE。
+
+        为什么单开一条路径：`cache embeds` 只需要 TE，但默认 `load(with_text_encoder=True)`
+        会把 14 GB transformer 搬上 GPU、把 17.5 GB TE 搬进 30 GB 内存的 CPU —— 两头都白付，
+        还容易把内存顶进 swap。TE 单独占 GPU（17.5 GB < 32 GB）编码一条 prompt 只要几秒，
+        编完即随进程退出释放。
+        """
+        from diffusers import QwenImage21Pipeline
+        from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+
+        t0 = time.time()
+        if _is_hub_repo_id(path):
+            pipe = QwenImage21Pipeline.from_pretrained(
+                str(path), dtype=model_dtype, transformer=None, vae=None
+            )
+        else:
+            root = Path(path) if path is not None else self.default_path()
+            te = Qwen3VLForConditionalGeneration.from_pretrained(
+                root / "text_encoder", dtype=model_dtype
+            )
+            pipe = QwenImage21Pipeline(
+                scheduler=None,
+                vae=None,
+                text_encoder=te,
+                processor=Qwen3VLProcessor.from_pretrained(root / "processor"),
+                transformer=None,
+            )
+        pipe.text_encoder.to(device)
+        pipe.set_progress_bar_config(disable=True)
+        if verbose:
+            print(f"[load] text encoder only（跳过 DiT 与 VAE）{time.time() - t0:.1f} s | "
+                  f"显存 {torch.cuda.memory_allocated() / 2**30:.1f} GiB"
+                  if torch.cuda.is_available() else
+                  f"[load] text encoder only（跳过 DiT 与 VAE）{time.time() - t0:.1f} s",
+                  flush=True)
+        return pipe
+
     def denoiser(self, pipe) -> torch.nn.Module:
         return pipe.transformer
 
