@@ -230,6 +230,7 @@ volta_t2iopt/
 
 configs/              # V100 推理引擎推荐配置（engine_v100.toml）
 scripts/              # 多步数长周期基准编排（bench_steps.sh）+ 单 block 逐算子测量台（deep_block.py）
+                      # + Qwen-Image-2.1-Turbo 分阶段归因（phase_qwen21.py）
 Dockerfile            # 锁定 PyTorch 2.8.0+cu128 的 V100 容器部署镜像
 example/              # 8 个渐进式使用案例（含引擎推理、HTTP 服务与自定义 ModelAdapter）
 ```
@@ -325,10 +326,11 @@ example/              # 8 个渐进式使用案例（含引擎推理、HTTP 服�
 | `768²` | 2372 | 19.93 | 0.95 | 17.50 / 18.60 |
 | `1024²` | 4638 | 38.82 | 1.71 | 20.20 / 22.00 |
 
-- **归因**：GEMM 64.0% / 注意力（cutlass fmha）24.5% / elementwise 10.3%。
-  GEMM 段实测 `18.5 TFLOPS`，而这块卡上 `cublas` 的 fp16 GEMM 可达上限是 `19.1–19.8 TFLOPS`（同机微基准）
-  —— 即 **GEMM 已到 roofline 的 95%**，剩下的是注意力内核效率（sm_70 没有比 mem-efficient 更好的可用内核，
-  `cuDNN` 要求 sm80+、`flash-attn` 不支持 Volta、Triton 在 sm_70 上不给 `tl.dot` 发 HMMA，均已在 EVIDENCE 里逐个实测）。
+- **归因**：GEMM `24.42 s`（67%）/ cutlass fmha `9.31 s`（26%）/ elementwise ~10%。
+  GEMM 实测 **19.1 TFLOPS**，与这块卡 `cublas` 的 fp16 可达上限（`19.1–19.8 TFLOPS`，同机微基准）持平
+  —— **GEMM 已到 roofline**，剩下可追的是注意力内核效率（`7.6 / 19.1`）。
+  但 sm_70 没有更好的可用内核：`cuDNN` 要求 sm80+、`flash-attn` 不支持 Volta、
+  `flex_attention`/自写 Triton 在 sm_70 上只有 `0.1–0.6 TFLOPS`（Triton 不给 `tl.dot` 发 HMMA），已在 EVIDENCE 逐个实测。
 - **零成本质量优化**：少步数时必须从蒸馏表 `sample_sigmas` 里**等距抽取**，不能换成线性表。
   同种子对比 8 步参考图：4 步 `SSIM 0.6744 → 0.8941`（`17.18 → 23.68 dB`）、6 步 `0.6826 → 0.9595`（`17.59 → 29.42 dB`），延迟不变。
 

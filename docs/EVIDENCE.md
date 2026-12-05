@@ -269,8 +269,22 @@ volta-t2iopt validate --preset v100_sm70 --size 512 --steps 2 --tag s5 --warmup 
 
 ### 9.3 归因：GEMM 已到这张卡的可达上限
 
-`volta-t2iopt profile --preset v100_sm70 --size 1024 --steps 2 --no-layers`
-（`results/profile_v100_sm70_qwen-image-2.1-turbo_1024.json`）：
+两条独立口径（都落盘，可复跑）：
+
+1. **模块级 CUDA event**（`python scripts/phase_qwen21.py --preset v100_sm70 --size 1024 --steps 8`）——
+   绝对值可用，不挂 profiler，`1024² / 8 步` 去噪墙钟 `36.28 s`：
+
+| 段 | 耗时 | 调用 | 占去噪 |
+|---|---:|---:|---:|
+| `linear(total)`（全部 GEMM） | 24.42 s | 1856 | 67.3% |
+| `attn(total)` | 18.59 s | 256 | 51.2% |
+| ↳ 其中 `sdpa` | 9.31 s | 288 | 25.7% |
+| ↳ 其中 `prepare_qkv`（4 投影 + qk-norm + RoPE） | 7.31 s | 256 | 20.1% |
+| `mlp(total)` | 16.67 s | 256 | 46.0% |
+| `rmsnorm(q/k)` | 0.58 s | 512 | 1.6% |
+
+2. **`profile` 的 kernel 分类**（`results/profile_v100_sm70_qwen-image-2.1-turbo_1024.json`）——
+   占比可用、绝对值被 profiler 抬高（同一次 run：profiler `6064 ms` vs 干净 `4547 ms`）：
 
 | 分类 | 单次 forward (ms) | 占比 |
 |---|---:|---:|
@@ -278,22 +292,22 @@ volta-t2iopt validate --preset v100_sm70 --size 512 --steps 2 --tag s5 --warmup 
 | `attn`（cutlass fmha） | 1128 | 24.5% |
 | `elt`（norm/RoPE/转换/残差） | 473 | 10.3% |
 | `other` | 55 | 1.2% |
-| **kernel 合计** | **4599** | 干净墙钟 `4547 ms/fwd`（profiler 口径 `6064 ms`） |
 
-与 FLOPs 对账（`1024²` / 8 步）：
+与 FLOPs 对账（`1024²` / 8 步，FLOPs 由 `scripts/phase_qwen21.py` 按模块形状累加，不写死）：
 
-| 项 | 每步 FLOPs | 8 步合计 | 实测 | 达到 |
+| 项 | 8 步合计 FLOPs | 实测 | 达到 | 本卡可达上限 |
 |---|---:|---:|---:|---:|
-| GEMM（注意力 4 投影 + SwiGLU 3 矩阵，32 层） | 57.2 TFLOP | 458 TFLOP | 24.7 s | **18.5 TFLOPS** |
-| SDPA（32 头 × 4096 q × 4141 kv × 128d） | 8.9 TFLOP | 71 TFLOP | 9.4 s | 7.6 TFLOPS |
+| GEMM（注意力 4 投影 + SwiGLU 3 矩阵 + `img_in`/`proj_out`，32 层） | 466 TFLOP | 24.42 s | **19.1 TFLOPS** | 19.1–19.8（`cublas`，同机微基准） |
+| SDPA（32 头 × 4096 q × 4141 kv × 128d） | 71.1 TFLOP | 9.31 s | 7.6 TFLOPS | 同上（`mem-efficient` 内核上限） |
 
-卡上 `cublas` 的 fp16 GEMM 可达上限（同机实测，`4096³ / 4096×4096×12288 / 4096×12288×4096`）：
-**19.1–19.8 TFLOPS**（`bf16` 2.5、`fp32` 3.1；`cublas` 与 `cublasLt` 同值）。即
-**GEMM 段已达到可达上限的 95%**，`hybrid_linear` 的预缩放/反缩放（`amax` 归约 + 两次向量化往返）
-合计只占 `0.7 s / 24.7 s`——每层多一次归约的代价在这里可以忽略。
+GEMM 上限的同机微基准（`torch.matmul`，`4096³` / `4096×4096×12288` / `4096×12288×4096`，warmup 25 轮）：
+**19.1–19.8 TFLOPS**（`bf16` 2.5、`fp32` 3.1；`cublas` 与 `cublasLt` 同值，`allow_fp16_reduced_precision_reduction`
+开/关也同值）。即 **GEMM 段已经等于这张卡 `cublas` 的可达上限**，`hybrid_linear` 的预缩放/反缩放
+（每层一次 `amax` 归约 + 两次向量化往返）合计只占 `0.7 s / 24.4 s`——每层多一次归约的代价在这里可以忽略。
 
 结论：**这个模型在 V100 上就是 GEMM-roofline bound**。剩下的天花板只有两块：
-注意力内核效率（§9.4，sm_70 没有更好的可用内核）与 ~10% 的 elementwise 尾巴。
+注意力内核效率（§9.4，sm_70 没有更好的可用内核；`7.6 / 19.1` 差出的 `≈5.6 s` 就是全部可追空间）
+与 ~10% 的 elementwise 尾巴。
 
 ### 9.4 注意力内核审计：sm_70 上没有更好的选择（已逐个实测）
 
@@ -376,6 +390,9 @@ volta-t2iopt bench --model qwen-image-2.1-turbo --preset v100_sm70 --sizes 512 7
   --warmup 1 --repeats 3 --skip-existing
 volta-t2iopt bench --model qwen-image-2.1-turbo --preset v100_sm70 --size 1024 \
   --steps-list 4 6 8 --warmup 1 --repeats 3 --skip-existing
+
+# 5) 分阶段归因（CUDA event，不挂 profiler；§9.3 的绝对值来自这里）
+python scripts/phase_qwen21.py --preset v100_sm70 --size 1024 --steps 8
 ```
 
 ### 9.9 已知边界
