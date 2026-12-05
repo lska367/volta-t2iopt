@@ -29,12 +29,25 @@ from .base import GenerationConditions, ModelAdapter
 
 
 def _resolve_sigmas(pipe: Any, steps: int) -> list[float] | None:
-    """当请求步数与 checkpoint 预设 `sample_sigmas` 不一致时，生成对应步数的线性 sigma。"""
+    """当请求步数与 checkpoint 预设 `sample_sigmas` 不一致时，派生一条同长度的 sigma 表。
+
+    为什么不能直接 `linspace(1, 1/steps)`：Turbo checkpoint 的 `sample_sigmas` 是**蒸馏出来的
+    轨迹**，它的特征是「前面平坦、最后一步从 0.4146 直接跳到 0」。换成线性表后收尾项变成
+    `1/steps`（4 步时是 0.25），模型在训练里从没走过这条尾段，画质塌得比少走几步更厉害。
+    所以少于官方表时**等距抽取官方表**（首尾都保留），多于官方表时才在表上线性补点。
+    """
     cfg = getattr(pipe, "config", None)
     sample_sigmas = getattr(cfg, "sample_sigmas", None)
-    if sample_sigmas is not None and len(sample_sigmas) != steps:
-        return np.linspace(1.0, 1.0 / steps, steps).tolist()
-    return None
+    if sample_sigmas is None or len(sample_sigmas) == steps:
+        return None
+    table = np.asarray(sample_sigmas, dtype=np.float64)
+    n = table.size
+    grid = np.arange(n, dtype=np.float64)
+    wanted = np.linspace(0.0, n - 1.0, steps)
+    if steps < n:
+        picked = np.round(wanted).astype(int)          # 等距抽取：首尾项一定被选中
+        return table[picked].tolist()
+    return np.interp(wanted, grid, table).tolist()      # 多于官方表：表上线性补点
 
 
 def _is_hub_repo_id(path: Any) -> bool:

@@ -321,3 +321,24 @@ def test_build_prompt_embeds_uses_encoding_only_loader(monkeypatch, tmp_path: Pa
     cond = rt_cache.load_conditions(adapter, "portrait", dtype=torch.bfloat16, device="cpu")
     assert cond.tensors[0].shape == (1, 4, 32)
 
+
+def test_resolve_sigmas_keeps_distilled_tail():
+    """步数少于官方表时等距抽取官方 sigma 表，不能用线性表抹掉 0.41→0 的收尾大跳。"""
+    from volta_t2iopt.models.qwen_image_21 import _resolve_sigmas
+
+    table = [1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568]
+    pipe = types.SimpleNamespace(config=types.SimpleNamespace(sample_sigmas=table))
+
+    assert _resolve_sigmas(pipe, 8) is None                     # 8 步走官方表
+    four = _resolve_sigmas(pipe, 4)
+    assert four == [table[0], table[2], table[5], table[7]]
+    assert four[0] == 1.0 and four[-1] == table[-1]             # 首尾保留
+    two = _resolve_sigmas(pipe, 2)
+    assert two == [table[0], table[-1]]
+
+    more = _resolve_sigmas(pipe, 16)
+    assert len(more) == 16
+    assert more[0] == pytest.approx(1.0) and more[-1] == pytest.approx(table[-1])
+    assert all(a > b for a, b in zip(more, more[1:]))           # 单调递减
+
+    assert _resolve_sigmas(types.SimpleNamespace(config=types.SimpleNamespace(sample_sigmas=None)), 3) is None
