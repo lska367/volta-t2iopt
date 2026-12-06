@@ -47,7 +47,7 @@ tar -czf /tmp/$(basename $PWD)_$(date +%Y%m%d-%H%M%S).tar.gz \
 改动后必须跑，全绿才能说「完成」：
 
 ```bash
-.venv/bin/python -m pytest -q          # 当前基线：151 项通过（纯 CPU，不需要权重）
+.venv/bin/python -m pytest -q          # 当前基线：157 项通过（纯 CPU，不需要权重）
 ```
 
 - 涉及 CUDA / Triton / 真机性能的改动，另外说明「未在真机验证」而不是含糊带过。

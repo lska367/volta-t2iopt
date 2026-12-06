@@ -439,3 +439,25 @@ def test_cfg_uses_cached_negative_conditions(tmp_path: Path, monkeypatch):
     assert isinstance(imgs[0], Image.Image)
     assert torch.is_tensor(seen.get("negative_prompt_embeds"))   # 负向条件来自缓存
     assert float(seen.get("true_cfg_scale")) == 2.0
+
+
+def test_engine_accepts_prebuilt_conditions_without_te(monkeypatch, tmp_path: Path):
+    """引擎拿到外部条件（`cache cond` 产物）时应跳过编码：te_ms=0、cache_hit=True。"""
+    from volta_t2iopt.engine import GenerationRequest
+
+    monkeypatch.setenv("VOLTA_T2IOPT_CACHE", str(tmp_path))
+    pipe = _tiny_qwen21_pipe(with_te=True)
+    adapter = QwenImage21Adapter()
+    cond = adapter.encode(pipe, "a portrait", device="cpu", image=_rgba(64, 64),
+                          output_resolution=64)
+    cfg = vt.EngineConfig(model="qwen-image-2.1-turbo", preset="auto", device="cpu",
+                          use_disk_embed_cache=False)
+    engine = vt.VoltaT2IEngine.from_pipe(pipe, capability=_volta_cap(), device="cpu", config=cfg)
+    try:
+        resp = engine.generate(GenerationRequest(prompt="ignored", conditions=cond,
+                                                 width=64, height=64, steps=2, seed=0))
+        assert resp.image.size == (64, 64)
+        assert resp.cache_hit is True and resp.timing.te_ms == 0.0
+        assert resp.prompt == "a portrait"          # 条件文件里的提示词
+    finally:
+        engine.close()
