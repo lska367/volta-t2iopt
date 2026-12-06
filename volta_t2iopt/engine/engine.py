@@ -327,7 +327,12 @@ class VoltaT2IEngine:
         rid = req.request_id
         try:
             self.progress.set_stage(rid, "encoding")
-            conditions, cache_hit, te_ms = self._encode_conditions(req.prompt, req.negative_prompt)
+            if req.conditions is not None:
+                # 外部条件（离线 `cache cond`）：跳过编码，TE 不必加载
+                conditions = req.conditions.to(str(self.adapter.pipe_device(self.pipe)))
+                cache_hit, te_ms = True, 0.0
+            else:
+                conditions, cache_hit, te_ms = self._encode_conditions(req.prompt, req.negative_prompt)
             self.progress.set_stage(rid, "denoising")
 
             if torch.cuda.is_available():

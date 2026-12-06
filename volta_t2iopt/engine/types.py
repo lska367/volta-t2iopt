@@ -111,6 +111,9 @@ class GenerationRequest:
     # 参考图（图生图）：base64 或 data URL；strength ∈ (0, 1]，越大越偏离参考图
     image: str | None = field(default=None, repr=False)
     strength: float | None = None
+    # 预先算好的条件（`cache cond` 产出）。给出时跳过文本编码——TE 与 DiT 无法同时驻留的
+    # 模型（如 Qwen-Image-2.1-Turbo）只能走这条路把「参考图条件」带进推理。
+    conditions: Any = field(default=None, repr=False)
 
     @property
     def has_reference(self) -> bool:

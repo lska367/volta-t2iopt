@@ -28,9 +28,16 @@ def run(args) -> int:
     steps = args.steps or sess.adapter.default_steps
     tag_part = f"_{args.tag}" if args.tag else ""
     stem = f"val_{sess.adapter.name}_{preset_label(args.preset)}_{size}_{steps}step{tag_part}"
+    conditions = None
+    if getattr(args, "cond", None):
+        from ..runtime.cache import load_condition
+
+        conditions = load_condition(args.cond)
+        print(f"[cond] {args.cond}（prompt={conditions.prompt[:40]!r}）", flush=True)
     res = generate(pipe, sess.adapter, prompt=args.prompt, size=size, steps=steps,
                    seed=args.seed, capture_latents=True, out_dir=args.out, stem=stem,
-                   runs=args.runs, warmup=args.warmup,
+                   runs=args.runs, warmup=args.warmup, guidance=args.guidance,
+                   conditions=conditions,
                    verbose=not args.quiet,
                    extra_meta=dict(kind="validate", preset=args.preset,
                                    model_dtype=dtype_name(sess.model_dtype),

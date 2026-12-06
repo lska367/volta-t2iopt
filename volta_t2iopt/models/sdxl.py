@@ -56,7 +56,10 @@ class SDXLAdapter(ModelAdapter):
     def decoder(self, pipe) -> torch.nn.Module | None:
         return pipe.vae
 
-    def encode(self, pipe, prompt: str, device: str = "cuda") -> GenerationConditions:
+    def encode(self, pipe, prompt: str, device: str = "cuda",
+               image: Any = None) -> GenerationConditions:
+        if image is not None:
+            raise NotImplementedError(f"{self.name} 不支持参考图条件（条件 token）")
         out = pipe.encode_prompt(prompt, prompt_2=None, device=device,
                                  num_images_per_prompt=1,
                                  do_classifier_free_guidance=False)

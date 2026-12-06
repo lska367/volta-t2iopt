@@ -20,10 +20,10 @@ from typing import Any
 
 import torch
 
-from ..config import dtype_name
+from ..config import dtype_from_str, dtype_name
 from ..models.base import GenerationConditions, ModelAdapter, WeightCacheSpec
 from ..paths import cache_root
-from ..prompts import PROMPTS
+from ..prompts import NEGATIVE_KEY, NEGATIVE_PROMPT, PROMPTS
 
 
 class Tick:
@@ -109,19 +109,32 @@ def build_prompt_embeds(adapter: ModelAdapter, *, weights_dir: Path | None = Non
 
     payload: dict[str, Any] = {"prompts": dict(PROMPTS), "from_dtype": dtype_name(dtype),
                                "embeds": {}}
-    for name, prompt in PROMPTS:
-        cond = adapter.encode(pipe, prompt, device=device)
-        payload["embeds"][name] = dict(
+
+    def _store(key: str, cond) -> None:
+        payload["embeds"][key] = dict(
             tensors=[t.detach().to("cpu", dtype if t.is_floating_point() else t.dtype)
                      for t in cond.tensors],
             extras={k: (v.detach().to("cpu", dtype if v.is_floating_point() else v.dtype)
                         if torch.is_tensor(v) else v)
                     for k, v in cond.extras.items()},
         )
+
+    for name, prompt in PROMPTS:
+        cond = adapter.encode(pipe, prompt, device=device)
+        _store(name, cond)
         if verbose:
             shapes = [tuple(t.shape) for t in cond.tensors[:2]]
             print(f"    {name:10s} {len(cond.tensors)} 层 {shapes}", flush=True)
     tick(f"编码 {len(PROMPTS)} 条 prompt")
+
+    # 负向条件：`true_cfg_scale > 1` 时才会用到（Qwen-Image 2.1 官方就不开 CFG，这里只留消融口）。
+    # 一次只多 0.5 s，但它让“CFG 到底值不值”能用 CLI 复现，而不是靠临时脚本。
+    cond = adapter.encode(pipe, NEGATIVE_PROMPT, device=device)
+    _store(NEGATIVE_KEY, cond)
+    payload["prompts"][NEGATIVE_KEY] = NEGATIVE_PROMPT
+    if verbose:
+        print(f"    {NEGATIVE_KEY:10s} {tuple(cond.tensors[0].shape)} (CFG 用)", flush=True)
+
     torch.save(payload, path)
     if verbose:
         print(f"-> {path} ({path.stat().st_size / 2**20:.1f} MiB)", flush=True)
@@ -200,7 +213,7 @@ def pipe_model_dtype(pipe, adapter: ModelAdapter) -> torch.dtype:
     """条件张量该用什么精度：**跟随实际加载的模型**，而不是适配器的原生精度。
 
     否则 `--model-dtype float32`（fp32 真值参考）会拿着 bf16 条件张量去喂 fp32 权重，
-    矩阵乘直接 dtype 不匹配 —— 这正是历史文档里"对 fp32 真值 SSIM"那条结论用当前 CLI
+    矩阵乘直接 dtype 不匹配 —— 这正是历史文档里“对 fp32 真值 SSIM”那条结论用当前 CLI
     复现不出来的原因。
     """
     try:
@@ -229,3 +242,122 @@ def prepare_conditions(pipe, adapter: ModelAdapter, prompt: str, *, use_cache: b
         raise RuntimeError("pipeline 没有文本编码器，也没有条件缓存；"
                            "先跑 volta-t2iopt cache embeds")
     return adapter.encode(pipe, prompt, device=device).to(device)
+
+
+def load_negative_conditions(adapter: ModelAdapter, *, dtype: torch.dtype | None = None,
+                             device: str = "cuda") -> GenerationConditions | None:
+    """CFG 用的负向条件；没有缓存就返回 None（由调用方决定报错还是退回不开 CFG）。"""
+    try:
+        return load_conditions(adapter, NEGATIVE_KEY, dtype=dtype, device=device)
+    except (FileNotFoundError, KeyError):
+        return None
+
+
+# --------------------------------------------------------------------- 图条件（参考图）
+def condition_dir(adapter: ModelAdapter) -> Path:
+    return cache_root() / f"{adapter.name}-cache" / "cond"
+
+
+def condition_path(adapter: ModelAdapter, prompt: str, image, size: int,
+                   dtype: torch.dtype) -> Path:
+    """条件文件按 (prompt, 图片字节, 目标分辨率, 精度) 哈希命名 —— 同图同词复用，不同则新建。"""
+    import hashlib
+    import io
+
+    h = hashlib.sha1()
+    h.update(prompt.encode("utf-8"))
+    h.update(f"|{size}|{dtype_name(dtype)}".encode())
+    if image is not None:
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        h.update(buf.getvalue())
+    return condition_dir(adapter) / f"cond_{h.hexdigest()[:16]}.pt"
+
+
+def save_condition(adapter: ModelAdapter, cond: GenerationConditions, path: Path,
+                   *, size: int, dtype: torch.dtype, verbose: bool = True) -> Path:
+    """把一份条件（含参考图）落盘：TE 只需跑一次，之后推理不加载 TE。"""
+    import io
+
+    # `output_resolution` 决定参考图被编码到多大面积（→ `image_pad_mask` 的槽位数），
+    # 必须和条件一起存：跑的时候若按目标分辨率重算，掩码与 latent 序列就错位。
+    output_resolution = int(cond.extras.get("output_resolution") or size)
+    payload: dict[str, Any] = {
+        "prompt": cond.prompt,
+        "size": int(size),
+        "output_resolution": output_resolution,
+        "dtype": dtype_name(dtype),
+        "tensors": [t.detach().to("cpu", dtype if t.is_floating_point() else t.dtype)
+                    for t in cond.tensors],
+        "extras": {k: (v.detach().to("cpu", dtype if v.is_floating_point() else v.dtype)
+                       if torch.is_tensor(v) else v)
+                   for k, v in cond.extras.items()},
+        "image_png": None,
+    }
+    if cond.image is not None:
+        buf = io.BytesIO()
+        cond.image.save(buf, format="PNG")
+        payload["image_png"] = buf.getvalue()
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(payload, path)
+    if verbose:
+        kinds = [f"{k}{tuple(v.shape)}" for k, v in cond.extras.items() if torch.is_tensor(v)]
+        print(f"-> {path} ({path.stat().st_size / 2**20:.2f} MiB)"
+              f"{' 含参考图' if payload['image_png'] else ''} 条件 z: {kinds}", flush=True)
+    return path
+
+
+def load_condition(path: Path | str, *, device: str = "cuda",
+                   dtype: torch.dtype | None = None) -> GenerationConditions:
+    """读回 `save_condition` 的条件（`dtype` 给定就做一次精度转换，掩码保持整数/布尔）。"""
+    import io
+
+    from PIL import Image
+
+    blob = torch.load(Path(path), map_location="cpu", weights_only=False)
+    dt = dtype or dtype_from_str(blob.get("dtype", "bfloat16"))
+    image = None
+    if blob.get("image_png"):
+        image = Image.open(io.BytesIO(blob["image_png"])).convert("RGBA")
+
+    def _move(t):                    # 浮点张量按目标精度上卡；掩码保持整数/布尔
+        return t.to(device=device, dtype=dt) if t.is_floating_point() else t.to(device=device)
+
+    extras = {k: (_move(v) if torch.is_tensor(v) else v)
+              for k, v in blob.get("extras", {}).items()}
+    # 老文件没有这个字段：退回构建时的 size（当年就是按它编码的）
+    extras.setdefault("output_resolution",
+                      int(blob.get("output_resolution") or blob.get("size") or 0) or None)
+    if extras.get("output_resolution") is None:
+        extras.pop("output_resolution")
+
+    return GenerationConditions(
+        prompt=blob.get("prompt", ""),
+        tensors=[_move(t) for t in blob["tensors"]],
+        extras=extras,
+        image=image,
+    )
+
+
+def build_condition(adapter: ModelAdapter, *, prompt: str, image=None, size: int | None = None,
+                    weights_dir: Path | None = None, dtype: torch.dtype = torch.bfloat16,
+                    device: str = "cuda", force: bool = False,
+                    verbose: bool = True) -> Path:
+    """只加载 TE 编一条条件（可选参考图）并落盘；已有的同哈希条件直接复用。"""
+    size = int(size or adapter.default_size)
+    path = condition_path(adapter, prompt, image, size, dtype)
+    if path.exists() and not force:
+        if verbose:
+            print(f"[skip] 已存在条件文件：{path}", flush=True)
+        return path
+
+    tick = Tick()
+    pipe = adapter.load_for_encoding(path=weights_dir, model_dtype=dtype,
+                                     device=device, verbose=verbose)
+    tick("加载文本编码器")
+    with torch.inference_mode():
+        cond = adapter.encode(pipe, prompt, device=device, image=image,
+                              output_resolution=size)
+    tick("编码条件" + ("（含参考图）" if image is not None else ""))
+    return save_condition(adapter, cond, path, size=size, dtype=dtype, verbose=verbose)

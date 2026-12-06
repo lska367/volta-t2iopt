@@ -12,13 +12,14 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+
 from pathlib import Path
 from typing import Any, ClassVar
 
 import torch
 
-from .base import GenerationConditions, ModelAdapter, WeightCacheSpec
+from .base import (GenerationConditions, ModelAdapter, WeightCacheSpec,
+                   vae_encode_dtype_bridge)
 
 
 class ZImageAdapter(ModelAdapter):
@@ -97,7 +98,10 @@ class ZImageAdapter(ModelAdapter):
     def decoder(self, pipe) -> torch.nn.Module | None:
         return pipe.vae
 
-    def encode(self, pipe, prompt: str, device: str = "cuda") -> GenerationConditions:
+    def encode(self, pipe, prompt: str, device: str = "cuda",
+               image: Any = None) -> GenerationConditions:
+        if image is not None:
+            raise NotImplementedError(f"{self.name} 不支持参考图条件（条件 token）")
         pe = pipe.encode_prompt(prompt, device=device, do_classifier_free_guidance=False)
         feats = pe[0] if isinstance(pe, (tuple, list)) else pe
         assert isinstance(feats, (list, tuple)), f"预期 list[tensor]，拿到 {type(feats)}"
@@ -175,29 +179,5 @@ class ZImageAdapter(ModelAdapter):
         return list(images) if isinstance(images, (list, tuple)) else [images]
 
 
-@contextmanager
-def _vae_encode_dtype_bridge(vae, latent_dtype: torch.dtype):
-    """img2img 会把参考图按 *transformer* 精度（bf16）送进 `vae.encode`，
-    但在 Volta 上 VAE 被 decoder_fp16 / 加载时转成了 fp16，直接调用会报 dtype 不匹配。
-    这里临时包装 encode：输入转成 VAE 自身精度，输出的 latent 分布再转回去噪精度。
-    """
-    from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
-
-    orig = vae.encode
-    vae_dtype = next(vae.parameters()).dtype
-
-    def encode(x, *args, **kwargs):
-        out = orig(x.to(vae_dtype), *args, **kwargs)
-        dist = getattr(out, "latent_dist", None)
-        if dist is not None:
-            out.latent_dist = DiagonalGaussianDistribution(dist.parameters.to(latent_dtype))
-        return out
-
-    vae.encode = encode
-    try:
-        yield
-    finally:
-        try:
-            del vae.encode          # 恢复类方法（去掉实例属性）
-        except AttributeError:
-            vae.encode = orig
+# 兼容旧名：实现已提到 `base.vae_encode_dtype_bridge`，Qwen-Image-2.1 也用同一份
+_vae_encode_dtype_bridge = vae_encode_dtype_bridge

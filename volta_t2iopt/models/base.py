@@ -7,12 +7,43 @@ pass 层只关心三件事：denoiser 在哪、decoder 在哪、模型原生什�
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Iterator
 
 import torch
 
 from ..paths import cache_root
+
+
+@contextmanager
+def vae_encode_dtype_bridge(vae, latent_dtype: torch.dtype) -> Iterator[None]:
+    """让「按 transformer 精度送进 VAE 的参考图」不因 VAE 已转 fp16 而 dtype 不匹配。
+
+    去噪精度（bf16）与 decoder 精度（`decoder_fp16` → fp16）在这块卡上是刻意分开的，
+    而 img2img / 条件图的字节流来自去噪精度那一侧。这里临时包装 `vae.encode`：
+    **输入**转成 VAE 自身精度，**输出**的 latent 分布再转回去噪精度，两边都不改权重。
+    """
+    from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
+
+    orig = vae.encode
+    vae_dtype = next(vae.parameters()).dtype
+
+    def encode(x, *args, **kwargs):
+        out = orig(x.to(vae_dtype), *args, **kwargs)
+        dist = getattr(out, "latent_dist", None)
+        if dist is not None:
+            out.latent_dist = DiagonalGaussianDistribution(dist.parameters.to(latent_dtype))
+        return out
+
+    vae.encode = encode
+    try:
+        yield
+    finally:
+        try:
+            del vae.encode          # 恢复类方法（去掉实例属性）
+        except AttributeError:
+            vae.encode = orig
 
 
 @dataclass
@@ -26,11 +57,18 @@ class WeightCacheSpec:
 
 @dataclass
 class GenerationConditions:
-    """文本条件。层数/形状归一化到 `list[torch.Tensor]`，方便缓存与对比。"""
+    """文本（+ 可选参考图）条件。层数/形状归一化到 `list[torch.Tensor]`，方便缓存与对比。
+
+    `image` 是**参考图本身**（PIL），不是 latent：Qwen-Image-2.1 这类「条件图作为额外 token」
+    的模型要在每次生成时由 VAE 现编码，而且 TE 侧的视觉塔要把同一张图当视觉上下文。
+    把这个字段和文本条件放在一起，是为了让「图条件」也能像 prompt 一样离线缓存
+    （TE 与 DiT 无法同时驻留的卡上，这是唯一能跑图生图的形态）。
+    """
 
     prompt: str = ""
     tensors: list[torch.Tensor] = field(default_factory=list)
     extras: dict[str, Any] = field(default_factory=dict)
+    image: Any = None
 
     def to(self, device: str | torch.device, dtype: torch.dtype | None = None) -> "GenerationConditions":
         self.tensors = [
@@ -50,6 +88,7 @@ class GenerationConditions:
             tensors=[t.detach().to("cpu").clone() for t in self.tensors],
             extras={k: (v.detach().to("cpu").clone() if torch.is_tensor(v) else v)
                     for k, v in self.extras.items()},
+            image=self.image,
         )
 
 
@@ -64,7 +103,8 @@ class ModelAdapter(ABC):
     default_steps: ClassVar[int] = 9
     default_guidance: ClassVar[float] = 0.0
     cache_spec: ClassVar[WeightCacheSpec | None] = None
-    supports_reference_image: ClassVar[bool] = False   # 是否支持参考图（图生图）
+    supports_reference_image: ClassVar[bool] = False   # 是否支持「以参考图为起点」（strength 型图生图）
+    supports_condition_image: ClassVar[bool] = False   # 是否支持「参考图当条件」（条件 token，无 strength）
     size_multiple: ClassVar[int] = 8                    # width/height 需要对齐的倍数
 
     # --- 加载 ---
@@ -96,8 +136,9 @@ class ModelAdapter(ABC):
 
     # --- 条件与生成 ---
     @abstractmethod
-    def encode(self, pipe, prompt: str, device: str = "cuda") -> GenerationConditions:
-        """跑文本编码器（需要 TE 已加载）。"""
+    def encode(self, pipe, prompt: str, device: str = "cuda",
+               image: Any = None) -> GenerationConditions:
+        """跑文本编码器（需要 TE 已加载）。`image` 为参考图时由 `supports_condition_image` 的适配器处理。"""
 
     @abstractmethod
     def run(self, pipe, conditions: GenerationConditions, *, size: int, steps: int,

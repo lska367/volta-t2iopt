@@ -20,6 +20,13 @@ PROMPTS: list[tuple[str, str]] = [
 BY_NAME: dict[str, str] = {name: p for name, p in PROMPTS}
 DEFAULT: str = PROMPTS[0][1]
 
+#: CFG（`true_cfg_scale > 1`）用的负向条件。**Qwen-Image 2.1 官方就默认不开 CFG**
+#: （`true_cfg_scale = 1.0`，每步 1 次 forward），这里保留这条缓存只是为了让“CFG 到底值不值”
+#: 能用 CLI 复现（`--guidance 4`），而不是靠临时脚本。空字符串会被 tokenizer 展开成
+#: 一个极短序列，与官方示例里 `negative_prompt=" "` 等价。
+NEGATIVE_PROMPT: str = " "
+NEGATIVE_KEY: str = "__negative__"
+
 
 def resolve(prompt: str) -> str:
     """既接受 key（如 "portrait"）也接受完整 prompt。"""

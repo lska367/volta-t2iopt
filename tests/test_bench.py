@@ -182,10 +182,11 @@ class FakeAdapter(ModelAdapter):
     def decoder(self, pipe=None):
         return None
 
-    def encode(self, pipe, prompt, device="cuda"):
+    def encode(self, pipe, prompt, device="cuda", image=None):
         return GenerationConditions(prompt=prompt)
 
-    def run(self, pipe, conditions, *, size, steps, seed=0, output_type="pil", callback=None):
+    def run(self, pipe, conditions, *, size, steps, seed=0, output_type="pil", callback=None,
+            width=None, height=None, guidance_scale=None, num_images=1):
         self.calls.append(steps)
         for step in range(steps):
             time.sleep(0.001)

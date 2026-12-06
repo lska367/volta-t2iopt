@@ -15,14 +15,17 @@ def add_parser(sub: argparse._SubParsersAction, name: str) -> argparse.ArgumentP
     p.add_argument("--path", default=None, help="显式指定权重目录")
     p.add_argument("--preset", default=None, help="优化 preset（auto / v100_sm70 / s3 / s2 / noop / .toml）")
     p.add_argument("--device", default=None, help="设备（默认 cuda）")
-    p.add_argument("--prompt", "-p", action="append", required=True,
-                   help="提示词（可重复传入多次以批量生成，也支持内置别名 portrait/street/still）")
+    p.add_argument("--prompt", "-p", action="append", default=None,
+                   help="提示词（可重复传入多次以批量生成，也支持内置别名 portrait/street/still）；"
+                        "给了 --cond 时可省略（用条件文件里的提示词）")
     p.add_argument("--negative-prompt", default=None, help="负向提示词")
     p.add_argument("--size", type=int, default=None, help="正方形分辨率（同时设置宽和高）")
     p.add_argument("--width", type=int, default=None, help="输出宽度（8 的倍数）")
     p.add_argument("--height", type=int, default=None, help="输出高度（8 的倍数）")
     p.add_argument("--steps", type=int, default=None, help="去噪步数")
     p.add_argument("--guidance", type=float, default=None, help="CFG guidance scale")
+    p.add_argument("--cond", default=None,
+                   help="离线条件文件（`cache cond` 产出；含参考图条件，运行时不需要 TE）")
     p.add_argument("--seed", type=int, default=0, help="随机种子（批量时依次递增）")
     p.add_argument("--num-images", type=int, default=1, help="每条 prompt 生成张数")
     p.add_argument("--output", "-o", default="results/infer",
@@ -60,15 +63,28 @@ def _build_engine_config(args: argparse.Namespace) -> EngineConfig:
 
 
 def run(args: argparse.Namespace) -> int:
+    if not args.prompt and not args.cond:
+        print("需要一个提示词：--prompt/-p <提示词>（或用 --cond 指定离线条件文件）")
+        return 2
     cfg = _build_engine_config(args)
     width = args.width or args.size
     height = args.height or args.size
     out_path = Path(args.output)
 
+    conditions = None
+    if args.cond:
+        from ..runtime.cache import load_condition
+
+        conditions = load_condition(args.cond, device=cfg.device)
+        print(f"[cond] {args.cond}（prompt={conditions.prompt[:40]!r}"
+              f"{'，含参考图' if conditions.image is not None else ''}）", flush=True)
+
+    prompts = args.prompt or ([conditions.prompt] if conditions is not None else [])
     with VoltaT2IEngine(cfg) as engine:
-        for i, prompt in enumerate(args.prompt):
+        for i, prompt in enumerate(prompts):
             req = GenerationRequest(
-                prompt=prompt,
+                prompt=conditions.prompt if conditions is not None else prompt,
+                conditions=conditions,
                 negative_prompt=args.negative_prompt,
                 width=width,
                 height=height,
@@ -79,7 +95,7 @@ def run(args: argparse.Namespace) -> int:
                 output_type="pil",
             )
             resp = engine.generate(req)
-            target = out_path if len(args.prompt) == 1 else out_path
+            target = out_path if len(prompts) == 1 else out_path
             saved = resp.save(target)
             print(
                 f"[{resp.model} {resp.width}x{resp.height}/{resp.steps}step seed={resp.seed}] "

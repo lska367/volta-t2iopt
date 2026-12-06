@@ -65,6 +65,20 @@ def _stem(model: str, preset: str, size: int, steps: int, tag: str) -> str:
     return f"bench_{model}_{preset_label(preset)}_{size}_{steps}step{('_' + tag) if tag else ''}"
 
 
+def _load_cond(args):
+    """`--cond`（`cache cond` 产出的离线条件）：含参考图条件，运行时不需要 TE。"""
+    path = getattr(args, "cond", None)
+    if not path:
+        return None
+    from ..runtime.cache import load_condition
+
+    cond = load_condition(path)
+    if not args.quiet:
+        kind = "含参考图" if cond.image is not None else "纯文本"
+        print(f"[cond] {path}（{kind}，prompt={cond.prompt[:40]!r}）", flush=True)
+    return cond
+
+
 def quality_checks(payload: dict) -> list[dict]:
     """出图本身的硬门限：快但图是 nan 的结果不能算 PASS。"""
     if payload.get("img_nan"):
@@ -130,6 +144,10 @@ def _child_bench_cmd(args, *, preset: str, size: int, steps: int, warmup: int,
         cmd.append("--latents")
     if args.measure:
         cmd.append("--measure")
+    if getattr(args, "guidance", None) is not None:
+        cmd += ["--guidance", str(args.guidance)]
+    if getattr(args, "cond", None):
+        cmd += ["--cond", str(args.cond)]
     if args.gpu_samples > 0:
         cmd += ["--gpu-samples", str(args.gpu_samples)]
     return cmd
@@ -220,8 +238,10 @@ def _run_single(args) -> int:
                 config=sess.config.to_dict(),
                 load_s=round(load_s, 1), warmup=warmup, repeats=repeats,
                 env=env_snapshot(), gpu_before=gpu_before)
+    conditions = _load_cond(args)
     res = generate(pipe, sess.adapter, prompt=args.prompt, size=size, steps=steps,
-                   seed=args.seed, runs=repeats, warmup=warmup,
+                   seed=args.seed, runs=repeats, warmup=warmup, guidance=args.guidance,
+                   conditions=conditions,
                    capture_latents=args.latents, out_dir=args.out, stem=stem,
                    save=not args.no_save, verbose=not args.quiet, extra_meta=meta,
                    on_run=on_run)

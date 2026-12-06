@@ -48,7 +48,7 @@ class RunResult:
 def generate(pipe, adapter: ModelAdapter | None = None, *, prompt: str = "portrait",
              conditions: GenerationConditions | None = None, size: int | None = None,
              steps: int | None = None, seed: int = 0, runs: int = 1, warmup: int = 0,
-             output_type: str = "pil", capture_latents: bool = False,
+             guidance: float | None = None, output_type: str = "pil", capture_latents: bool = False,
              out_dir: Path | str | None = None, tag: str = "", stem: str | None = None,
              use_cache: bool = True, save: bool = True, verbose: bool = True,
              extra_meta: dict | None = None,
@@ -85,7 +85,8 @@ def generate(pipe, adapter: ModelAdapter | None = None, *, prompt: str = "portra
             recorder.start()
             t_start = time.perf_counter()
             images = adapter.run(pipe, conditions, size=size, steps=steps, seed=seed,
-                                 output_type=output_type, callback=recorder)
+                                 output_type=output_type, callback=recorder,
+                                 guidance_scale=guidance)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
             wall_ms = (time.perf_counter() - t_start) * 1e3
@@ -127,6 +128,7 @@ def generate(pipe, adapter: ModelAdapter | None = None, *, prompt: str = "portra
     image = images[0] if images else None
     result.image = image
     result.meta = dict(model=adapter.name, size=size, steps=steps, seed=seed,
+                       guidance=(None if guidance is None else float(guidance)),
                        prompt=conditions.prompt, forwards=result.timing.forwards,
                        warmup=warmup, runs_measured=len(timings),
                        prep_ms=round(prep_ms, 1), te_cached=bool(use_cache))

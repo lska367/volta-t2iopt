@@ -37,7 +37,10 @@ class GenericAdapter(ModelAdapter):
     def decoder(self, pipe) -> torch.nn.Module | None:
         return getattr(pipe, "vae", None)
 
-    def encode(self, pipe, prompt: str, device: str = "cuda") -> GenerationConditions:
+    def encode(self, pipe, prompt: str, device: str = "cuda",
+               image: Any = None) -> GenerationConditions:
+        if image is not None:
+            raise NotImplementedError(f"{self.name} 不支持参考图条件（条件 token）")
         out = pipe.encode_prompt(prompt, device=device, num_images_per_prompt=1,
                                  do_classifier_free_guidance=False)
         out = out if isinstance(out, (tuple, list)) else (out,)

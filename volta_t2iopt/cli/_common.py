@@ -18,6 +18,11 @@ def add_model_args(p: argparse.ArgumentParser, *, preset_default: str = "auto") 
     p.add_argument("--steps", type=int, default=None, help="默认用适配器的 default_steps")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--prompt", default="portrait")
+    p.add_argument("--guidance", type=float, default=None,
+                   help="guidance / CFG 系数（默认用适配器的 default_guidance；"
+                        "Qwen-Image-2.1 需 >1 且已缓存负向条件才会真正开启 CFG）")
+    p.add_argument("--cond", default=None,
+                   help="离线条件文件（`cache cond` 产出：含 prompt/image 条件，运行时不需要 TE）")
     p.add_argument("--tag", default="")
     p.add_argument("--out", default=None, help="产物目录（默认 results/）")
     p.add_argument("--measure", action="store_true", help="能力探针额外跑 GEMM/SDPA 微基准")

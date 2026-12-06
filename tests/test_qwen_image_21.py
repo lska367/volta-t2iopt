@@ -45,10 +45,18 @@ class _FakeProcessor:
 
     def __call__(self, *, text, padding=True, padding_side="left", return_tensors="pt", images=None):
         bsz = len(text)
-        seq = 7
+        # 无图：固定 7 个 token（前 3 个会被 `_drop_idx` 丢掉）。
+        # 有图：Qwen3-VL 的 patch=16、merge=2 → 每个 `<|image_pad|>` 覆盖 32×32 像素，
+        # 而每个 image slot 在 DiT 侧再展开成 2×2 个 latent token。数量必须和参考图尺寸对得上，
+        # 否则 transformer 里 `joint[:, image_pad_mask] = hidden_states` 会形状不匹配。
+        n_pads = 1
+        if images is not None:
+            w, h = images[0].size
+            n_pads = max(1, (h // 32) * (w // 32))
+        seq = 6 + n_pads
         ids = torch.full((bsz, seq), 10, dtype=torch.long)
         if images is not None:
-            ids[:, 3] = 151655
+            ids[:, 3:3 + n_pads] = 151655
         mask = torch.ones((bsz, seq), dtype=torch.long)
         return _FakeBatch(input_ids=ids, attention_mask=mask)
 
@@ -342,3 +350,92 @@ def test_resolve_sigmas_keeps_distilled_tail():
     assert all(a > b for a, b in zip(more, more[1:]))           # 单调递减
 
     assert _resolve_sigmas(types.SimpleNamespace(config=types.SimpleNamespace(sample_sigmas=None)), 3) is None
+
+
+def _rgba(w: int, h: int) -> Image.Image:
+    return Image.new("RGBA", (w, h), (200, 30, 30, 255))
+
+
+def test_encode_with_reference_image_and_run(tmp_path: Path, monkeypatch):
+    """参考图当条件（TI2I）：encode 带 image、run 把同一张图交给 pipeline。"""
+    monkeypatch.setenv("VOLTA_T2IOPT_CACHE", str(tmp_path))
+    pipe = _tiny_qwen21_pipe(with_te=True)
+    adapter = QwenImage21Adapter()
+    cond = adapter.encode(pipe, "turn this into a photo", device="cpu", image=_rgba(64, 48),
+                          output_resolution=64)
+    assert cond.image is not None and cond.image.mode == "RGBA"
+    assert torch.is_tensor(cond.extras.get("image_pad_mask"))
+
+    seen: dict = {}
+    orig_call = type(pipe).__call__
+
+    def spy(self, *a, **kw):
+        seen.update(kw)
+        return orig_call(self, *a, **kw)
+
+    monkeypatch.setattr(type(pipe), "__call__", spy)
+    imgs = adapter.run(pipe, cond, size=64, steps=2, seed=0)
+    assert isinstance(imgs[0], Image.Image)
+    assert seen.get("image") is not None                     # 参考图传给 pipeline
+    assert seen.get("output_resolution") == 64               # 与目标分辨率对齐
+
+
+def test_reference_image_rejects_cfg():
+    pipe = _tiny_qwen21_pipe(with_te=True)
+    adapter = QwenImage21Adapter()
+    cond = adapter.encode(pipe, "x", device="cpu", image=_rgba(64, 64), output_resolution=64)
+    with pytest.raises(RuntimeError, match="参考图条件与 CFG 不能同时用"):
+        adapter.run(pipe, cond, size=64, steps=2, guidance_scale=4.0)
+
+
+def test_run_img2img_points_to_offline_conditions():
+    """引擎侧的 strength 型图生图对 Qwen 不适用，报错必须给出可行做法。"""
+    pipe = _tiny_qwen21_pipe(with_te=False)
+    with pytest.raises(NotImplementedError, match="cache cond"):
+        QwenImage21Adapter().run_img2img(pipe, GenerationConditions(prompt="x"), image=_rgba(64, 64),
+                                         strength=0.6, steps=2, width=64, height=64)
+
+
+def test_condition_cache_roundtrip(tmp_path: Path):
+    """条件文件（含参考图）落盘再读回：图像、掩码、dtype 都要跟着走。"""
+    cond = GenerationConditions(
+        prompt="p",
+        tensors=[torch.ones(1, 5, 8, dtype=torch.bfloat16)],
+        extras={"image_pad_mask": torch.tensor([[True] * 3 + [False] * 2])},
+        image=_rgba(32, 32),
+    )
+    path = rt_cache.save_condition(QwenImage21Adapter(), cond, tmp_path / "c.pt",
+                                   size=64, dtype=torch.bfloat16, verbose=False)
+    back = rt_cache.load_condition(path, device="cpu", dtype=torch.float32)
+    assert back.prompt == "p"
+    assert back.tensors[0].dtype is torch.float32
+    assert back.extras["image_pad_mask"].dtype is torch.bool
+    assert back.image is not None and back.image.size == (32, 32) and back.image.mode == "RGBA"
+
+
+def test_cfg_uses_cached_negative_conditions(tmp_path: Path, monkeypatch):
+    """`true_cfg_scale > 1` 时从缓存取负向条件（每步 2 次 forward）。"""
+    monkeypatch.setenv("VOLTA_T2IOPT_CACHE", str(tmp_path))
+    adapter = QwenImage21Adapter()
+    cache_path = rt_cache.embed_cache_path(adapter, torch.bfloat16)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"prompts": {"__negative__": " "},
+                "embeds": {"__negative__": {
+                    "tensors": [torch.zeros(1, 4, 32, dtype=torch.bfloat16)],
+                    "extras": {}}}}, cache_path)
+
+    pipe = _tiny_qwen21_pipe(with_te=True)
+    cond = adapter.encode(pipe, "a cat", device="cpu")
+    seen: dict = {}
+    orig_call = type(pipe).__call__
+
+    def spy(self, *a, **kw):
+        seen.update(kw)
+        return orig_call(self, *a, **kw)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(type(pipe), "__call__", spy)
+        imgs = adapter.run(pipe, cond, size=64, steps=2, seed=0, guidance_scale=2.0)
+    assert isinstance(imgs[0], Image.Image)
+    assert torch.is_tensor(seen.get("negative_prompt_embeds"))   # 负向条件来自缓存
+    assert float(seen.get("true_cfg_scale")) == 2.0
