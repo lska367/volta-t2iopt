@@ -333,6 +333,13 @@ example/              # 8 个渐进式使用案例（含引擎推理、HTTP 服�
   `flex_attention`/自写 Triton 在 sm_70 上只有 `0.1–0.6 TFLOPS`（Triton 不给 `tl.dot` 发 HMMA），已在 EVIDENCE 逐个实测。
 - **零成本质量优化**：少步数时必须从蒸馏表 `sample_sigmas` 里**等距抽取**，不能换成线性表。
   同种子对比 8 步参考图：4 步 `SSIM 0.6744 → 0.8941`（`17.18 → 23.68 dB`）、6 步 `0.6826 → 0.9595`（`17.59 → 29.42 dB`），延迟不变。
+- **参考图（TI2I）走离线条件**：TE 与 DiT 不能同驻，所以 `cache cond --image` 用 17.5 GB 的
+  Qwen3-VL 编一次条件（`62 s`，含参考图 PNG 的 10 MB 文件），之后 `infer/bench --cond` 只加载 DiT：
+  `1024²`/8 步 `51.47 s`（`6227 ms/fwd`，前缀 1139 token，比纯文本 +34%）、峰值 `22.3 GiB`。
+- **CFG 消融**：`--guidance 4` 每步 2 次 forward（`9079 ms`，1.96×），与 `gs=1` 的图
+  `SSIM 0.7002`，只有构图分叉没有质量增益 —— 与「Turbo 是 CFG-free 蒸馏」一致，默认 `1.0`。
+- **`torch.compile` 无收益**：`1.00×`，`reduce-overhead`（CUDA graph）capture 直接失败；
+  根因是 inductor 不支持 RoPE 的 `view_as_complex`，图被切断。
 
 > 完整归因表、注意力内核审计、VAE 与显存分析、复现命令见 [`docs/EVIDENCE.md` §9](docs/EVIDENCE.md#9-qwen-image-21-turbo7b单流-ditbf16-native实测2026-12-05)。
 

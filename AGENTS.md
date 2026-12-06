@@ -65,7 +65,8 @@ tar -czf /tmp/$(basename $PWD)_$(date +%Y%m%d-%H%M%S).tar.gz \
 
 - 支持的适配器：Z-Image-Turbo / Qwen-Image-2.1-Turbo / FLUX.1 / SD3 / SD3.5 / SDXL / Generic
   （`volta_t2iopt/models/`）。Qwen-Image-2.1-Turbo 的 TE（17.5 GB）与 DiT（14 GB）不能同时驻留 32 GB 卡：
-  条件缓存走 `load_for_encoding`（只加载 TE），推理只加载 DiT + VAE，见 `docs/EVIDENCE.md` §9。
+  条件缓存走 `load_for_encoding`（只加载 TE），推理只加载 DiT + VAE；参考图（TI2I）同理走
+  `cache cond --image` + `--cond`，运行时不加载 TE。见 `docs/EVIDENCE.md` §9。
 - **MiniMax-H3-Image 支持已于 2026-12-05 整体撤销，不要重新引入**（含其配套的 `quant_prescale`
   pass、`example/11_*`、`docs/MINIMAX_H3_IMAGE.md`、`scripts/*_minimax_h3*`）。若要重新支持，
   当作一个新特性从提交边界干净的起点重做，并按第 1、2 节分批提交。

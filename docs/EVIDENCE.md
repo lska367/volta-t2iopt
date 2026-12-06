@@ -393,18 +393,112 @@ volta-t2iopt bench --model qwen-image-2.1-turbo --preset v100_sm70 --size 1024 \
 
 # 5) 分阶段归因（CUDA event，不挂 profiler；§9.3 的绝对值来自这里）
 python scripts/phase_qwen21.py --preset v100_sm70 --size 1024 --steps 8
+
+# 6) 参考图条件（TI2I）：TE 只跑一次，之后推理不加载 TE
+volta-t2iopt cache cond --model qwen-image-2.1-turbo \
+  --image ~/models/qwen-image-2.1-turbo/assets/turbo-boat-input.png \
+  --prompt "$(cat edit_prompt.txt)" --size 1024
+volta-t2iopt bench --model qwen-image-2.1-turbo --preset v100_sm70 \
+  --cond ~/models/qwen-image-2.1-turbo-cache/cond/cond_<sha>.pt \
+  --size 1024 --steps 8 --warmup 1 --repeats 3 --tag edit2
+volta-t2iopt infer --model qwen-image-2.1-turbo --preset v100_sm70 \
+  --cond ~/models/qwen-image-2.1-turbo-cache/cond/cond_<sha>.pt --size 512 --steps 8
+
+# 7) CFG 消融（负向条件来自 cache embeds）
+volta-t2iopt bench --model qwen-image-2.1-turbo --preset v100_sm70 \
+  --size 1024 --steps 8 --guidance 4 --warmup 1 --repeats 3 --tag cfg4
+
+# 8) torch.compile 是否有收益
+python scripts/compile_qwen21.py
 ```
 
 ### 9.9 已知边界
 
 - **TE 不能与 DiT 同驻**：想省掉条件缓存那一次编码（实测 `9.0 s` 加载 + `4.9 s` 编码），
-  就得同时把 30.2 GiB 权重放进 32 GB 卡上，不可行。
-- **`true_cfg_scale > 1` 需要负向条件**：每步会变成 2 次 forward（`diffusers` 会以 `negative_prompt` 为准）。
-  本库的 `run()` 支持透传 `negative_prompt_embeds`，但**未实测**其延迟与画质（默认 `1.0` 关闭 CFG，与官方 Turbo 用法一致）。
-- **图生图 / 参考图未支持**：`QwenImage21Pipeline` 的 `image=` 会走 Qwen3-VL 视觉塔，
-  需要 TE 在推理期驻留（同 §9.1 的显存冲突），`supports_reference_image=False`。
-- **`torch.compile` 未验证**：`flex_attention` 路径在 sm_70 上编译即 OOM（§9.4）；
-  `torch.compile` 整块在 Z-Image 上是 `1.00×`（§8.5），本模型未单独重测。
-- **绝对数字受降频位影响**：全程 `hw_slowdown / hw_power_brake` 置位、满载 `SM 1230–1372 MHz`、`功耗 47–83 W`（仅为 250 W 上限的 19–33%）。
+  就得同时把 30.2 GiB 权重放进 32 GB 卡上，不可行。参考图条件同理走离线（§9.10.1）。
+- **参考图与 CFG 不能同时用**：缓存的负向条件没有对应参考图的视觉上下文，两路 token 布局
+  会错位，代码里显式报错（§9.10.2）。
+- **`run_img2img`（strength 型图生图）对 Qwen 不适用**：参考图是条件 token 而非初始 latent，
+  引擎侧会报错并指向 `cache cond`，不会静默降级。
+- **`torch.compile` 无收益**：`1.00×`，`reduce-overhead` 直接失败（§9.10.3）。
+- **`fp32` 真值参考跑不了**：7B × fp32 = 28 GB，加激活超过 32 GB；质量口径只能用
+  「vs bf16 基线」（§9.2）并显式说明这不是回归。
+- **绝对数字受降频位影响**：全程 `hw_slowdown / hw_power_brake` 置位、满载 `SM 1230–1372 MHz`、
+  `功耗 47–83 W`（仅为 250 W 上限的 19–33%）。
   这台机器上 `fp16` GEMM 上限就是 `19–20 TFLOPS`（历史记录同样是 `21.5 TFLOPS`），所以「GEMM 到顶」的结论对本卡成立，
   **不能外推成「V100 只有 20 TFLOPS」**。
+
+### 9.10 参考图条件（TI2I）、CFG 与 `torch.compile` 实测（补齐 §9.9 的未做项）
+
+#### 9.10.1 参考图当条件：离线编条件，推理不加载 TE
+
+Qwen-Image-2.1 的参考图不是 strength 型初始 latent，而是**额外的条件 token**：
+文本侧的视觉上下文由 17.5 GB 的 Qwen3-VL 产生，VAE 再把同一张图编成前置 latent。
+TE 与 DiT 不能同驻（§9.1），所以接入方式是「离线编条件 + 在线只跑 DiT」：
+
+```bash
+volta-t2iopt cache cond --model qwen-image-2.1-turbo --image turbo-boat-input.png \
+  --prompt "Create a photorealistic photograph of the motor yacht from the input sketch, ..." \
+  --size 1024
+# → ~/models/qwen-image-2.1-turbo-cache/cond/cond_b2b5405fcb4e0d61.pt（10.13 MiB，含参考图 PNG）
+volta-t2iopt bench --model qwen-image-2.1-turbo --preset v100_sm70 \
+  --cond <该文件> --size 1024 --steps 8 --warmup 1 --repeats 3
+```
+
+| 指标 | 纯文本（`portrait`，45 token 前缀） | 含参考图（1139 token 前缀） |
+|---|---:|---:|
+| 每 forward (ms) | 4638 | **6227**（+34%） |
+| 端到端 (s) | 38.82 | **51.47** |
+| VAE (s) | 1.71 | 1.65 |
+| 峰值显存 Alloc/Resv (GiB) | 20.20 / 22.00 | 22.30 / 24.70 |
+| 条件构建一次性成本 | 4.9 s / 1.6 MiB（5 条 prompt） | **62 s / 10.1 MiB**（视觉塔 4104 patch） |
+
+- 性能账对得上：前缀 1139 + 目标 4096 = 5235 token（+26%），实测 +34%，多出来的部分是
+  SDPA 的 `O(n²)` 与条件 token 的 KV 拼接。
+- 效果：官方示例那张游艇草图在 `1024²` 下被重绘成照片（黑船体 / 白色上层建筑 / 黄色烟囱 /
+  海面反光），与官方 demo 语义一致。
+- `512²` 下跑同一份条件（条件仍按 `output_resolution=1024` 编码）：`19.02 s` / `2328 ms/fwd` / `17.5 GiB`。
+
+**三个只有实测才会知道的坑**（都已在代码里注释）：
+
+1. **必须 `torch.inference_mode()`**：不关 autograd 时，`1024²` 参考图那次视觉塔 forward
+   要额外 14 GiB 激活，直接 OOM（关掉后峰值 19.1 GiB）。
+2. **先按 `output_resolution²` 面积缩放**：直接把 3200×1120 原图塞进视觉塔 = 1.8 万 patch token，
+   一次注意力要 11.7 GiB。
+3. **参考图必须是 RGBA**：这个 VAE `in_channels = 4`，而 `VaeImageProcessor` 的
+   `do_convert_rgb=False` 原样保留通道数 —— RGB 图变 3 通道后 VAE encode 形状不匹配。
+   同时 pipeline 会把 alpha 合成到白底后**只给视觉塔**，VAE 仍读 4 通道。
+4. **`output_resolution` 必须跟条件一起存**：`image_pad_mask` 的槽位数由它决定
+   （每槽 = 2×2 个 latent token）。按目标分辨率重算会让掩码与 latent 序列错位
+   （实测报错 `value tensor of shape [1996, 4096] cannot be broadcast`）。
+
+#### 9.10.2 CFG（`true_cfg_scale > 1`）：双倍时间换构图变化，不是质量增益
+
+负向条件随 `cache embeds` 一起编码（`__negative__`，`" "`，9 token，只多 0.5 s），
+`run()` 在 `gs > 1` 时自动取用；`bench/validate --guidance` 可直接复现。
+
+| 配置 | 每 forward (ms) | 端到端 (s) | vs gs=1 SSIM / PSNR | 峰值显存 |
+|---|---:|---:|---:|---:|
+| `gs = 1.0`（官方，无 CFG） | 4638 | 38.82 | — | 20.20 GiB |
+| `gs = 4.0`（负向 `" "`） | 9079（1.96×） | 74.31（1.91×） | 0.7002 / 17.80 dB | 20.20 GiB |
+
+每步 2 次 forward（正向 + 负向），开销就是账面上的 ~2×。图像本身仍然合理，但构图与
+`gs=1` 明显分叉（SSIM 0.70），没有可观测的质量提升 —— 这与「Turbo checkpoint 是 CFG-free
+蒸馏」一致，默认保持 `1.0`。参考图条件与 CFG **不能同时用**（缓存的负向条件没有对应参考图的
+视觉上下文，注入同一个 `image_pad_mask` 会让两路 token 布局错位），代码里显式报错。
+
+#### 9.10.3 `torch.compile`：1.00×，且 `reduce-overhead` 直接失败
+
+`python scripts/compile_qwen21.py`（`512²` / 2 步，V100）：
+
+| 模式 | 每 forward (ms) | 相对 eager |
+|---|---:|---:|
+| eager（`v100_sm70`） | 1017.6 | 1.00× |
+| `mode="default"` | 1019.7 | **1.00×** |
+| `mode="max-autotune-no-cudagraphs"` | 1019.6 | **1.00×** |
+| `mode="reduce-overhead"`（CUDA graph） | — | **失败**：`operation failed due to a previous error during capture` |
+
+原因不是"编译没生效"：inductor 明确警告 **不支持 complex 算子**，而 RoPE 走
+`torch.view_as_complex`，图在这里被切断，前后两端都退回 eager；`reduce-overhead` 在
+capture 阶段就报错（`dynamic_func` 反复重编译后 capture 失败）。与 Z-Image 上
+`torch.compile` 包 block 的 `1.00×`（§8.5）同一结论：**这个模型不需要 compile**。
