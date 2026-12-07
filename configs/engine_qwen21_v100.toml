@@ -1,0 +1,33 @@
+# Qwen-Image-2.1-Turbo 在线推理服务（Tesla V100-PCIE-32GB, sm_70）
+#
+# 启动：
+#   volta-t2iopt serve --config configs/engine_qwen21_v100.toml --port 8000
+#
+# 这台机器的硬约束：Qwen3-VL TE 原生 17.5 GB + DiT 14.2 GB = 30.2 GiB 权重，
+# 32 GB 卡放不下（详见 docs/EVIDENCE.md §9.1）。所以：
+#   - `text_encoder_quant = "nf4"`：TE 压到 5.96 GiB 并常驻 GPU，
+#     与 13.9 GiB 主干共 19.9 GiB（峰值 26.2 GiB @1024²）→ 任意 prompt 可在线编码
+#   - 量化权重落盘在 `~/models/qwen-image-2.1-turbo-te-nf4`，第二次启动 5 s 复用
+#   - `offload_text_encoder` 与量化互斥（会被自动忽略），量化 TE 就该常驻
+
+[engine]
+model = "qwen-image-2.1-turbo"
+preset = "v100_sm70"           # hybrid_linear + attn_fp16 + decoder_fp16 + fused_kernels
+device = "cuda"
+
+text_encoder_quant = "nf4"     # 关键：没有它就只能用离线条件（固定 prompt）
+with_text_encoder = true
+offload_text_encoder = false
+use_disk_embed_cache = true
+prompt_cache_size = 256        # 8 步模型下，同 prompt 复用时省掉编码（3.5 s → 0）
+
+# 1024² 时 VAE 解码占 1.7 s / 峰值 26.2 GiB；512² 可关掉 slicing 换速度
+enable_vae_slicing = true
+enable_vae_tiling = false
+
+warmup_on_load = true
+warmup_size = 512
+warmup_steps = 1
+max_queue_size = 32
+auto_empty_cache = false
+verbose = true

@@ -22,6 +22,7 @@ Tesla V100-32GB (sm_70) · Qwen-Image-2.1-Turbo 7B DiT · 1024×1024 / 8 steps
 bf16 基线 265.01 s  ──►  volta-t2iopt 38.82 s（6.83× 端到端加速，±0.19%，显存保留 26.8 → 22.0 GiB）
 每 Forward 31894 ms ──► 4638 ms（6.88×）· 质量 vs bf16 基线：SSIM 0.991 / PSNR 37.7 dB
 GEMM 段已达本卡 cublas 可达上限的 95%（18.5 / 19.4 TFLOPS）· 注意力内核审计见 docs/EVIDENCE.md §9.4
+在线服务：4-bit TE（17.5 GB → 5.96 GiB）+ fp16 主干同驻 → 任意 prompt，1024²/8 步 38 s、512²/8 步 9 s
 ```
 
 ---
@@ -174,6 +175,9 @@ with vt.optimize(pipe, preset="auto") as sess:
 | `noop` | 无 | 纯基线，用于 A/B 对照 |
 
 亦支持直接传入自定义 `.toml` 文件路径（如 `--preset ./my_preset.toml`）。
+
+引擎侧另有两份现成配置：`configs/engine_v100.toml`（Z-Image-Turbo）与
+`configs/engine_qwen21_v100.toml`（Qwen-Image-2.1-Turbo 在线服务，含 4-bit TE 说明）。
 
 ### 环境变量
 
@@ -341,7 +345,21 @@ example/              # 8 个渐进式使用案例（含引擎推理、HTTP 服�
 - **`torch.compile` 无收益**：`1.00×`，`reduce-overhead`（CUDA graph）capture 直接失败；
   根因是 inductor 不支持 RoPE 的 `view_as_complex`，图被切断。
 
-> 完整归因表、注意力内核审计、VAE 与显存分析、复现命令见 [`docs/EVIDENCE.md` §9](docs/EVIDENCE.md#9-qwen-image-21-turbo7b单流-ditbf16-native实测2026-12-05)。
+- **在线服务（任意 prompt）**：Qwen3-VL 压到 4-bit（`--te-quant nf4`，5.96 GiB）后与 13.9 GiB 主干同驻，
+  启动 `serve` 即可：
+
+  ```bash
+  volta-t2iopt serve --config configs/engine_qwen21_v100.toml --port 8000
+  curl -s -X POST localhost:8000/v1/images/generations -H 'Content-Type: application/json' \
+       -d '{"prompt":"a red paper lantern","size":"512x512"}'
+  ```
+
+  实测：`1024²`/8 步 冷 prompt 46.1 s、热 prompt 38.0 s；`512²`/8 步 **9.0 s**；
+  并发两路 512² = 9.0 / 17.9 s（单卡 FIFO）；4-bit TE 与原生 TE 出图 `SSIM 0.9437`。
+  社区没有「参数更少」的 Qwen-Image-2.1 蒸馏主干（全是步数 LoRA 与 int8/fp8/Q4 量化），
+  调研表见 [`docs/EVIDENCE.md` §9.11.1](docs/EVIDENCE.md#911-在线服务4-bit-te-常驻2026-12-06)。
+
+> 完整归因表、注意力内核审计、VAE 与显存分析、在线服务调研与实测见 [`docs/EVIDENCE.md` §9](docs/EVIDENCE.md#9-qwen-image-21-turbo7b单流-ditbf16-native实测2026-12-05)。
 
 ### 关键评估口径
 

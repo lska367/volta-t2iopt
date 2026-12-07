@@ -43,7 +43,8 @@ class ZImageAdapter(ModelAdapter):
 
     def load(self, *, path: Any = None, model_dtype: torch.dtype = torch.bfloat16,
              decoder_dtype: torch.dtype | None = None, device: str = "cuda",
-             with_text_encoder: bool = False, verbose: bool = True):
+             with_text_encoder: bool = False, text_encoder_quant: str | None = None,
+             verbose: bool = True):
         import time
 
         from diffusers import AutoencoderKL, FlowMatchEulerDiscreteScheduler, ZImagePipeline

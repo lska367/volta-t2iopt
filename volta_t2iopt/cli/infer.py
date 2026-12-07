@@ -31,6 +31,8 @@ def add_parser(sub: argparse._SubParsersAction, name: str) -> argparse.ArgumentP
     p.add_argument("--output", "-o", default="results/infer",
                    help="输出文件路径（单张）或目录（默认 results/infer）")
     p.add_argument("--with-te", action="store_true", help="常驻加载 Text Encoder（支持任意 prompt）")
+    p.add_argument("--te-quant", default=None, choices=["nf4"],
+                   help="TE 量化档（nf4：17.5 GB → 5.96 GiB，可与主干同驻）")
     p.add_argument("--offload-te", action="store_true",
                    help="按需将 Text Encoder 从 CPU 换入 GPU 编码（32GB V100 推荐）")
     p.add_argument("--vae-slicing", action="store_true", help="启用 VAE slicing 降低峰值显存")
@@ -49,6 +51,8 @@ def _build_engine_config(args: argparse.Namespace) -> EngineConfig:
         cfg.preset = args.preset
     if args.device is not None:
         cfg.device = args.device
+    if args.te_quant:
+        cfg.text_encoder_quant = args.te_quant
     if args.with_te:
         cfg.with_text_encoder = True
     if args.offload_te:

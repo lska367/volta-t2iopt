@@ -48,6 +48,9 @@ class EngineConfig:
     model_dtype: str | torch.dtype | None = None
     with_text_encoder: bool = False
     offload_text_encoder: bool = False
+    #: TE 量化档（"nf4" 目前只有 Qwen-Image-2.1 支持）。给定时 TE 与主干**同时驻留 GPU**，
+    #: 任意 prompt 都能在线编码；此时 `offload_text_encoder` 会被忽略。
+    text_encoder_quant: str | None = None
     use_disk_embed_cache: bool = True
     prompt_cache_size: int = 128
     warmup_on_load: bool = False
@@ -79,6 +82,7 @@ class EngineConfig:
                          if isinstance(self.model_dtype, torch.dtype) else self.model_dtype),
             with_text_encoder=self.with_text_encoder,
             offload_text_encoder=self.offload_text_encoder,
+            text_encoder_quant=self.text_encoder_quant,
             use_disk_embed_cache=self.use_disk_embed_cache,
             prompt_cache_size=self.prompt_cache_size,
             warmup_on_load=self.warmup_on_load,

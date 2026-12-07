@@ -26,6 +26,7 @@ from typing import Any, ClassVar
 import numpy as np
 import torch
 
+from ..config import dtype_name
 from .base import GenerationConditions, ModelAdapter, vae_encode_dtype_bridge
 
 
@@ -101,11 +102,15 @@ class QwenImage21Adapter(ModelAdapter):
     default_guidance: ClassVar[float] = 1.0
     supports_reference_image: ClassVar[bool] = True   # 参考图当条件（TI2I，没有 strength 语义）
     supports_condition_image: ClassVar[bool] = True
+    #: 17.5 GB 的 Qwen3-VL 压到 4-bit（实测 5.96 GiB）后才能和 13.9 GiB 的主干同驻 32 GB 卡，
+    #: 这是「任意 prompt 在线推理」的唯一可行路径（见 docs/EVIDENCE.md §9.11）。
+    supports_text_encoder_quant: ClassVar[bool] = True
     size_multiple: ClassVar[int] = 32          # vae_scale_factor(16) × 2
 
     def load(self, *, path: Any = None, model_dtype: torch.dtype = torch.bfloat16,
              decoder_dtype: torch.dtype | None = None, device: str = "cuda",
-             with_text_encoder: bool = False, verbose: bool = True):
+             with_text_encoder: bool = False, text_encoder_quant: str | None = None,
+             verbose: bool = True):
         from diffusers import (
             AutoencoderKLQwenImage21,
             FlowMatchEulerDiscreteScheduler,
@@ -133,6 +138,7 @@ class QwenImage21Adapter(ModelAdapter):
             return pipe
 
         root = Path(path) if path is not None else self.default_path()
+        self._last_root = root            # attach_text_encoder 复用同一个目录
         sample_sigmas = None
         index_path = root / "model_index.json"
         if index_path.exists():
@@ -184,6 +190,59 @@ class QwenImage21Adapter(ModelAdapter):
         if verbose:
             alloc = torch.cuda.memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
             print(f"[load] {root.name} transformer+VAE（跳过 17.5 GB 的 TE）"
+                  f"{time.time() - t0:.1f} s | 显存 {alloc:.1f} GiB", flush=True)
+        return pipe
+
+    def attach_text_encoder(self, pipe, *, quant: str | None = None,
+                            model_dtype: torch.dtype = torch.bfloat16, device: str = "cuda",
+                            verbose: bool = True):
+        """在**主干预处理完成之后**挂载 TE；`quant="nf4"` 时压到 4-bit 并常驻 GPU。
+
+        4-bit TE 实测 5.96 GiB（原生 16.3 GiB），与 13.9 GiB 主干共 19.9 GiB，
+        这是任意 prompt 在线编码的前提。权重缓存在 HF cache 里，第二次加载约 9 s。
+        """
+        from transformers import Qwen3VLForConditionalGeneration
+
+        root = Path(getattr(self, "_last_root", None) or self.default_path())
+        t0 = time.time()
+        if quant:
+            from transformers import BitsAndBytesConfig
+
+            from ..paths import cache_root
+
+            kind = str(quant).lower()
+            if kind not in ("nf4", "4bit", "int4"):
+                raise ValueError(f"不支持的 TE 量化 {quant!r}；本卡可用的是 nf4"
+                                 f"（bnb int8 内核要求 sm_75+）")
+            # 4-bit 权重落盘复用：每次启动现量化要 15 s（冷盘上百秒），落盘后重载只要 5 s。
+            # 5.94 GiB 磁盘换掉启动等待，对常驻服务是划算的。
+            quant_dir = cache_root() / f"{self.name}-te-{kind}"
+            if (quant_dir / "config.json").exists():
+                te = Qwen3VLForConditionalGeneration.from_pretrained(
+                    quant_dir, device_map={"": device})
+                if verbose:
+                    print(f"[load] TE {kind} 从 {quant_dir} 复用（免量化）", flush=True)
+            else:
+                cfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                         bnb_4bit_compute_dtype=torch.float16,
+                                         bnb_4bit_use_double_quant=True)
+                te = Qwen3VLForConditionalGeneration.from_pretrained(
+                    root / "text_encoder", quantization_config=cfg, device_map={"": device})
+                try:
+                    te.save_pretrained(quant_dir)
+                    if verbose:
+                        print(f"[load] TE {kind} 量化并缓存到 {quant_dir}", flush=True)
+                except Exception as exc:      # 存不下来不影响本次服务
+                    if verbose:
+                        print(f"[warn] TE {kind} 落盘失败（{exc}），本次仍可服务", flush=True)
+            pipe.text_encoder = te
+        else:
+            te = Qwen3VLForConditionalGeneration.from_pretrained(
+                root / "text_encoder", dtype=model_dtype)
+            pipe.text_encoder = te.to(device)
+        if verbose:
+            alloc = torch.cuda.memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
+            print(f"[load] TE {quant or dtype_name(model_dtype)} 挂载到 {device} "
                   f"{time.time() - t0:.1f} s | 显存 {alloc:.1f} GiB", flush=True)
         return pipe
 

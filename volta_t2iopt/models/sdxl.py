@@ -29,7 +29,8 @@ class SDXLAdapter(ModelAdapter):
 
     def load(self, *, path: Any = None, model_dtype: torch.dtype = torch.float16,
              decoder_dtype: torch.dtype | None = None, device: str = "cuda",
-             with_text_encoder: bool = True, verbose: bool = True):
+             with_text_encoder: bool = True, text_encoder_quant: str | None = None,
+             verbose: bool = True):
         from diffusers import StableDiffusionXLPipeline
 
         root = Path(path) if path is not None else self.default_path()

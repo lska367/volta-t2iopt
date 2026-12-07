@@ -105,14 +105,34 @@ class ModelAdapter(ABC):
     cache_spec: ClassVar[WeightCacheSpec | None] = None
     supports_reference_image: ClassVar[bool] = False   # 是否支持「以参考图为起点」（strength 型图生图）
     supports_condition_image: ClassVar[bool] = False   # 是否支持「参考图当条件」（条件 token，无 strength）
+    #: TE 的量化档（"nf4" / "int8" / None）。只有 TE 与主干大到无法同驻的模型才需要，
+    #: 适配器不支持时忽略。`None` = 原生精度。
+    supports_text_encoder_quant: ClassVar[bool] = False
     size_multiple: ClassVar[int] = 8                    # width/height 需要对齐的倍数
 
     # --- 加载 ---
     @abstractmethod
     def load(self, *, path: Any = None, model_dtype: torch.dtype = torch.bfloat16,
              decoder_dtype: torch.dtype | None = None, device: str = "cuda",
-             with_text_encoder: bool = False, verbose: bool = True):
-        """返回 pipeline。`with_text_encoder=False` 时 TE 为 None，调用必须传预计算的条件。"""
+             with_text_encoder: bool = False, text_encoder_quant: str | None = None,
+             verbose: bool = True):
+        """返回 pipeline。`with_text_encoder=False` 时 TE 为 None，调用必须传预计算的条件。
+
+        `text_encoder_quant` 只在 `supports_text_encoder_quant` 的适配器上生效（见 Qwen-Image-2.1：
+        4-bit TE 常驻 GPU 才能和 14 GB 主干同时驻留，从而支持任意 prompt 的在线推理）。
+        """
+
+    def attach_text_encoder(self, pipe, *, quant: str | None = None,
+                            model_dtype: torch.dtype = torch.bfloat16, device: str = "cuda",
+                            verbose: bool = True):
+        """把 TE 挂到**已经优化过**的 pipeline 上（量化 TE 必须走这条路）。
+
+        为什么不能一开始就加载：`hybrid_linear` 把 bf16 权重换成 fp16 时有一次约 +50% 的瞬时峰值，
+        若此时 5.96 GiB 的量化 TE 已驻留，32 GB 卡会 OOM —— 而且 `OptimizationSession` 会把
+        这个失败**降级成跳过**（只打印一行警告），于是 DiT 退回 bf16、白丢 1.6×。
+        实测就是这么踩到的（§9.11）。所以顺序固定为：加载主干 → 打补丁 → 再挂 TE。
+        """
+        raise NotImplementedError(f"{self.name} 不支持单独挂载 TE（请在 load() 里 with_text_encoder=True）")
 
     def load_for_encoding(self, *, path: Any = None, model_dtype: torch.dtype = torch.bfloat16,
                           device: str = "cuda", verbose: bool = True):

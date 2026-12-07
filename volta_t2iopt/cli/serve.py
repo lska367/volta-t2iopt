@@ -19,6 +19,9 @@ def add_parser(sub: argparse._SubParsersAction, name: str) -> argparse.ArgumentP
     p.add_argument("--preset", default=None, help="优化 preset（默认 auto）")
     p.add_argument("--device", default=None, help="设备（默认 cuda）")
     p.add_argument("--with-te", action="store_true", help="常驻加载 Text Encoder")
+    p.add_argument("--te-quant", default=None, choices=["nf4"],
+                   help="TE 量化档（Qwen-Image-2.1：nf4 把 17.5 GB 的 Qwen3-VL 压到 5.96 GiB，"
+                        "可与 13.9 GiB 主干同驻 → 支持任意 prompt 在线编码）")
     p.add_argument("--offload-te", action="store_true",
                    help="Text Encoder 驻留 CPU，缓存未命中时按需换入 GPU（32GB V100 推荐）")
     p.add_argument("--vae-slicing", action="store_true", help="启用 VAE slicing")
@@ -40,6 +43,8 @@ def _build_engine_config(args: argparse.Namespace) -> EngineConfig:
         cfg.preset = args.preset
     if args.device is not None:
         cfg.device = args.device
+    if args.te_quant:
+        cfg.text_encoder_quant = args.te_quant
     if args.with_te:
         cfg.with_text_encoder = True
     if args.offload_te:

@@ -502,3 +502,98 @@ volta-t2iopt bench --model qwen-image-2.1-turbo --preset v100_sm70 \
 `torch.view_as_complex`，图在这里被切断，前后两端都退回 eager；`reduce-overhead` 在
 capture 阶段就报错（`dynamic_func` 反复重编译后 capture 失败）。与 Z-Image 上
 `torch.compile` 包 block 的 `1.00×`（§8.5）同一结论：**这个模型不需要 compile**。
+
+### 9.11 在线服务：4-bit TE 常驻（2026-12-06）
+
+§9.1 的硬约束是「TE 17.5 GB + DiT 14.2 GB 不能同驻」，于是前面所有结果都建立在
+**离线条件**（固定 prompt）上。在线服务要求任意 prompt，所以必须让两者同时驻留 ——
+唯一可行的路是把 TE 压到 4-bit。
+
+#### 9.11.1 先说「有没有更小的蒸馏模型」：没有，能压的只有步数和精度
+
+在 Hugging Face / ModelScope 上把 Qwen-Image-2.1 家族扫了一遍（2026-12-06）：
+
+| 类型 | 代表仓库 | 参数量 | 体积 | 在本机（sm_70）能否在线跑 |
+|---|---|---:|---:|---|
+| 官方 Turbo | `Qwen/Qwen-Image-2.1-Turbo` | 7B DiT + 8.7B TE | 14.2 + 17.5 GB | 需 TE 量化（本节方案） |
+| 官方基座 | `Qwen/Qwen-Image-2.1` | 20B | ~40 GB | ❌ 权重就放不下 |
+| 步数蒸馏（LoRA） | `lightx2v/Qwen-Image-2.1-Lightning`(4 步)、`-Lightning-v2-RL`、`linoyts/Qwen-Image-2.1-DMD2-2steps`(2 步)、`Viggle/...-viggle-turbo`(6 步) | **不变（7B/20B）** | LoRA 0.06–0.64 GB | 只减 forward 次数，不减参数量 |
+| 精度量化 | `Viggle/...-6step-{int8,fp8}`(6.7 GB)、`-Q4_K_M`(4.0 GB)、`nunchaku-lite-int4`、`unsloth/...-GGUF` | 不变（7B） | 4.0–6.8 GB | int8 需 sm_75+；fp8 无 sm_70 算力；GGUF/int4 需另一套运行时（stable-diffusion.cpp / nunchaku） |
+| 「PE」系列 | `Qwen/Qwen-Image-2.1-PE-T2I/-I2I`、`ML-Intern-lab/...-Pocket-2B` | 17.5 GB / 3.5 GB | — | **是 prompt 改写模型，不是图像模型** |
+
+结论：**没有比 7B 更小的 Qwen-Image-2.1 蒸馏主干**（社区做的全是步数蒸馏与量化）。
+所以「在线」只能靠两件事：**步数**（8 → 2/4，需要额外 LoRA，质量待验证）与
+**TE 精度**（17.5 GB → 5.96 GiB，本节采用）。
+
+#### 9.11.2 实现：4-bit TE 常驻 + 「先打补丁、后挂 TE」的加载顺序
+
+`volta-t2iopt` 新增能力（无新依赖之外的 hack，用 `bitsandbytes` 的 nf4）：
+
+```bash
+volta-t2iopt serve --config configs/engine_qwen21_v100.toml --port 8000
+# 等价于
+volta-t2iopt serve --model qwen-image-2.1-turbo --preset v100_sm70 --te-quant nf4
+```
+
+| 项 | 原生 TE | nf4 TE |
+|---|---:|---:|
+| TE 显存 | 16.3 GiB | **5.96 GiB** |
+| TE + DiT + VAE 驻留 | 30.2 GiB（放不下） | **19.9 GiB** |
+| 峰值（`1024²`/8 步） | — | 26.2 GiB |
+| 首次量化 / 落盘后复用 | — | 15 s / **5 s** |
+| 编码一条新 prompt | — | **0.7–3.5 s**（首条含 warmup） |
+
+**踩到的坑（值得写进来）**：一开始把 4-bit TE 和主干一起加载，`hybrid_linear` 在把
+bf16 权重换成 fp16 时有约 +50% 的瞬时峰值，被挤到 OOM；而 `OptimizationSession` 的设计是
+「单点失败不影响其它 pass」，于是它**降级成跳过**、只打一行警告 —— 结果 DiT 静默退回 bf16，
+每 forward `4470 → 7454 ms`（1.67× 退化），排查时只看速度还以为 4-bit TE 有副作用。
+现在顺序固定为 **加载主干 → 打补丁 → 挂 TE**（`ModelAdapter.attach_text_encoder`），
+并有单测锁死这个顺序（`tests/test_te_quant.py`）。
+
+#### 9.11.3 实测（HTTP 服务，loopback）
+
+| 场景 | 端到端 | 分解 |
+|---|---:|---|
+| `1024²`/8 步，**冷** prompt（需编码） | **46.1 s** | 编码 3.5 s + 去噪 35.3 s + VAE 6.0 s（首解含 init） |
+| `1024²`/8 步，**热** prompt（LRU 命中） | **38.0 s** | 去噪 35.3 s + VAE 1.7 s |
+| `512²`/8 步（OpenAI 兼容端点） | **9.0 s** | 编码 0.7 s + 去噪 8.3 s + VAE 0.4 s |
+| 并发 2 × `512²` | 9.0 s / 17.9 s | 单卡有界 FIFO，第二个排队 |
+
+- `bench --te-quant nf4`（1024²/8 步，n=3）：**4470 ms/forward**，端到端 38.15 s，
+  条件准备 0.74 s，峰值 26.2 GiB —— 与离线条件路径（4638 ms）持平，即 TE 驻留几乎不干扰去噪。
+- **质量**：4-bit TE 与原生 TE 在同 prompt/同种子下出图 `SSIM 0.9437 / PSNR 26.36 dB`
+  （对比：fp16 vs bf16 主干是 0.9908）。语义一致（余弦相似度 0.94–0.95 的条件张量），
+  差异是采样轨迹分叉而非画质塌陷；要「原生 TE 的质量」仍可走离线条件（§9.10.1）。
+- 端点已验证：`/health`、`/v1/models`、`/v1/hardware`、`/v1/metrics`、`/v1/generate`
+  （`png_bytes` / `b64_json`）、`/v1/images/generations`（OpenAI 兼容，`size="512x512"`）。
+
+#### 9.11.4 复现
+
+```bash
+# 1) 启服务（首次会量化 TE 并落盘 ~5.9 GiB）
+volta-t2iopt serve --model qwen-image-2.1-turbo --preset v100_sm70 --te-quant nf4 --port 8123 --warmup
+
+# 2) 原生端点（返回 PNG 二进制或 b64）
+curl -s -X POST http://127.0.0.1:8123/v1/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"a lighthouse at sunset, oil painting","width":1024,"height":1024,"steps":8,"output_type":"png_bytes"}' \
+  -o out.png
+
+# 3) OpenAI 兼容端点（任何 SDK 直接接入）
+curl -s -X POST http://127.0.0.1:8123/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"a red paper lantern glowing at night","size":"512x512","response_format":"b64_json"}' \
+  -o out.json
+
+# 4) 在线路径的基准
+volta-t2iopt bench --model qwen-image-2.1-turbo --preset v100_sm70 --size 1024 --steps 8 \
+  --te-quant nf4 --prompt "<未缓存的 prompt>" --warmup 1 --repeats 3 --tag online
+```
+
+#### 9.11.5 已知边界（在线路径）
+
+- **4-bit TE 是有损的**（SSIM 0.94 vs 原生）：要原生质量就用离线条件（§9.10.1）。
+- **启动 ~2.5 min**（冷盘加载 DiT 116 s + TE 复用 5 s）；`--warmup` 再多一次 512² 前向。
+- **单卡串行**：并发请求按有界 FIFO 排队，第二个请求的延迟是第一轮的 2 倍。
+- **8 步是官方档**；想更快只能用 2/4 步蒸馏 LoRA（社区版多基于 20B 基座，未验证）。
+- `bnb` 的 **int8 内核要求 sm_75+**，本卡只有 nf4 可用（`--te-quant int8` 会明确报错）。

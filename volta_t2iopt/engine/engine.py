@@ -123,17 +123,29 @@ class VoltaT2IEngine:
             opt_cfg = _build_optimizer_config(self.config, capability=cap, model_dtype=mdt,
                                               device=self.config.device)
 
-            need_te = bool(self.config.with_text_encoder or self.config.offload_text_encoder)
+            quant = self.config.text_encoder_quant
+            need_te = bool(self.config.with_text_encoder or self.config.offload_text_encoder or quant)
+            if quant and self.config.offload_text_encoder:
+                # 量化 TE 的全部意义就是「常驻 GPU 才能和主干同驻」，卸载到 CPU 反而失去意义
+                self.config.offload_text_encoder = False
+                if self.config.verbose:
+                    print(f"[engine] text_encoder_quant={quant} → 忽略 offload_text_encoder"
+                          f"（TE 在 GPU 上按量化精度常驻）", flush=True)
             pipe = adapter.load(
                 path=self.config.path,
                 model_dtype=opt_cfg.model_dtype,
                 decoder_dtype=opt_cfg.effective_decoder_dtype(),
                 device=self.config.device,
-                with_text_encoder=need_te,
+                with_text_encoder=need_te and not quant,
                 verbose=self.config.verbose,
             )
             sess = optimize(pipe, config=opt_cfg, adapter=adapter, capability=cap,
                             model_dtype=opt_cfg.model_dtype, device=self.config.device)
+            if quant:
+                # 优化打完补丁后再挂 TE（原因见 runtime/loader.py 的同名注释）
+                adapter.attach_text_encoder(pipe, quant=quant, model_dtype=opt_cfg.model_dtype,
+                                            device=self.config.device,
+                                            verbose=self.config.verbose)
             self.pipe = pipe
             self.adapter = adapter
             self.capability = cap
@@ -145,7 +157,7 @@ class VoltaT2IEngine:
                 self._move_text_encoders("cpu")
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-            elif self.config.with_text_encoder:
+            elif self.config.with_text_encoder and not quant:
                 self._move_text_encoders(self.config.device)
 
             self._scheduler.start()

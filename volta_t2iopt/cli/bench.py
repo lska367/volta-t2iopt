@@ -34,6 +34,8 @@ from ._common import add_model_args
 def add_parser(sub, name: str = "bench") -> None:
     p = sub.add_parser(name, help="端到端：加载 + 预热 + 多次计时（中位数）")
     add_model_args(p)
+    p.add_argument("--te-quant", default=None, choices=["nf4"],
+                   help="TE 量化档（隐含 --with-te）：把 TE 与主干同时驻留，量的是在线路径")
     p.add_argument("--warmup", type=int, default=1, help="预热轮数，不计入统计（默认 1）")
     p.add_argument("--repeats", type=int, default=3, help="测量轮数（默认 3；n<3 只能算冒烟）")
     p.add_argument("--runs", type=int, default=None,
@@ -148,6 +150,8 @@ def _child_bench_cmd(args, *, preset: str, size: int, steps: int, warmup: int,
         cmd += ["--guidance", str(args.guidance)]
     if getattr(args, "cond", None):
         cmd += ["--cond", str(args.cond)]
+    if getattr(args, "te_quant", None):
+        cmd += ["--te-quant", str(args.te_quant)]
     if args.gpu_samples > 0:
         cmd += ["--gpu-samples", str(args.gpu_samples)]
     return cmd
@@ -213,6 +217,8 @@ def _run_single(args) -> int:
     t_load = time.perf_counter()
     pipe, sess = load_optimized(args.model, preset=args.preset, path=args.path,
                                 model_dtype=getattr(args, "model_dtype", None),
+                                with_text_encoder=bool(getattr(args, "te_quant", None)),
+                                text_encoder_quant=getattr(args, "te_quant", None),
                                 measure=args.measure, verbose=not args.quiet)
     load_s = time.perf_counter() - t_load
     if not args.quiet:
